@@ -41,7 +41,7 @@ from module.device.cloud_patch import (
 from module.device.control import TouchBuilder, ensure_int, ensure_time, insert_swipe, point2str
 from module.device.device import StuckAndClickMixin
 from module.device.screenshot import SCREEN_SIZE, limit_in
-from module.exception import GameNotRunningError, RequestHumanTakeover
+from module.exception import GameNotRunningError, RequestHumanTakeover, TaskStop
 
 # HTTP response headers that must be stripped when fulfilling a modified Fetch response body
 _STRIP_RESPONSE_HEADERS = frozenset({
@@ -62,6 +62,52 @@ _NODE_CONFIRM_LABELS = ('确认', '确定', '进入游戏')
 # WebRTC attaches a 2x2 placeholder track before the first real H.264/HEVC keyframe decodes;
 # require at least 320x180 before treating the video stream as live.
 MIN_CLOUD_VIDEO_SIZE = (320, 180)
+# Login expiry used to raise RequestHumanTakeover, and the scheduler then closed the
+# browser on idle. Keep the window open and recheck at this interval instead.
+LOGIN_RECHECK_SECONDS = 60.0
+_LOGIN_PAGE_KEYWORDS = ('手机号登录', '验证码登录', '密码登录', '扫码登录', '请登录')
+
+
+def cloud_lobby_login_ready(st, *, cookie_authed: bool = False) -> bool:
+    """True when the lobby can actually be started, not merely when a token exists.
+
+    A token appears before the「开始游戏」button is painted. Treating that as ready
+    made startup click once, fail, and restart — which closed the browser.
+    `cookie_authed` is accepted for callers that also checked cookies; a cookie alone
+    is not a visible start button.
+    """
+    del cookie_authed
+    if not isinstance(st, dict):
+        return False
+    if st.get('hasVideo'):
+        return True
+    body = str(st.get('bodyText') or '')
+    if any(kw in body for kw in _LOGIN_PAGE_KEYWORDS):
+        return False
+    if st.get('sessionTerminateCode') == 401:
+        return False
+    return any(lbl in body for lbl in _LOBBY_START_LABELS)
+
+
+def cloud_account_present(st, *, cookie_authed: bool = False) -> bool:
+    """True when the account is signed in but the lobby button may still be loading."""
+    if not isinstance(st, dict) or st.get('sessionTerminateCode') == 401:
+        return False
+    body = str(st.get('bodyText') or '')
+    if any(kw in body for kw in _LOGIN_PAGE_KEYWORDS):
+        return False
+    return bool(st.get('hasToken') or st.get('hasVideo') or cookie_authed)
+
+
+def cloud_status_needs_login(st, *, cookie_authed: bool = False) -> bool:
+    """True when this status is an explicit logged-out / expired page, not a loading lobby."""
+    if not isinstance(st, dict) or cloud_lobby_login_ready(st, cookie_authed=cookie_authed):
+        return False
+    if st.get('sessionTerminateCode') == 401:
+        return True
+    body = str(st.get('bodyText') or '')
+    return any(kw in body for kw in _LOGIN_PAGE_KEYWORDS) and not (st.get('hasToken') or cookie_authed)
+
 
 
 def _parse_touch_commands(commands: list[str]) -> list[tuple]:
@@ -137,6 +183,7 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
         self._patch_status: dict[str, bool] = {}
         self._screen_size_checked = False
         self._screen_black_checked = False
+        self._keep_browser_on_login_wait = False
         self._screenshot_interval = Timer(0.1)
         self._screenshot_mime = 'image/png'
         self._screenshot_quality = 1.0
@@ -468,6 +515,185 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
         vw, vh = int(st.get('videoWidth') or 0), int(st.get('videoHeight') or 0)
         return bool(st.get('hasVideo')) and vw >= MIN_CLOUD_VIDEO_SIZE[0] and vh >= MIN_CLOUD_VIDEO_SIZE[1]
 
+
+    def _read_bridge_status(self) -> dict | None:
+        try:
+            self._ensure_bridge()
+            st = self._eval('window.__apcBridge.status()', timeout=5.0)
+        except Exception:
+            return None
+        return st if isinstance(st, dict) else None
+
+    def _browser_process_alive(self) -> bool:
+        browser = getattr(self, '_browser', None)
+        if browser is None:
+            return False
+        is_alive = getattr(browser, 'is_alive', None)
+        return bool(is_alive()) if callable(is_alive) else True
+
+    def _login_wait_cancelled(self) -> bool:
+        # Only an explicit stop. task_switched() also reloads config and can be true just
+        # because another task is queued, which would abandon the open login window.
+        try:
+            from alasio.backend.worker.bridge import BackendBridge
+            backend = BackendBridge()
+            stopping = getattr(backend, 'scheduler_stopping', None)
+            if stopping is not None and stopping.is_set():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _sleep_login_recheck(self) -> None:
+        remaining = LOGIN_RECHECK_SECONDS
+        while remaining > 0:
+            if self._login_wait_cancelled():
+                raise TaskStop('云游戏登录等待已取消')
+            nap = 1.0 if remaining > 1.0 else remaining
+            time.sleep(nap)
+            remaining -= nap
+
+    def _await_manual_cloud_login(self, reason: str, st: dict | None = None) -> dict:
+        """
+        Login is missing or expired. Do not close the browser.
+
+        Recheck once a minute until the open page is logged in again. Stop only when the
+        user cancels the task, or the browser process itself is gone.
+        """
+        self._keep_browser_on_login_wait = True
+        logger.critical(
+            f'{reason}。浏览器保持打开，请在当前窗口完成登录；每 '
+            f'{int(LOGIN_RECHECK_SECONDS)} 秒自动检查一次'
+        )
+        if bool(getattr(self.config, 'CloudGame_Headless', False)):
+            logger.warning(
+                '当前云游戏浏览器是无头模式，这个登录页没有可见窗口。'
+                '请先停止任务，在云游戏设置里关闭无头模式后再登录'
+            )
+        self.stuck_record_clear()
+        seen_login_form = False
+        reloaded_after_form = False
+        while True:
+            if self._login_wait_cancelled():
+                raise TaskStop('云游戏登录等待已取消')
+            if not self._browser_process_alive():
+                raise GameNotRunningError('等待登录时浏览器进程已退出')
+            if st is None:
+                st = self._read_bridge_status()
+            cookie_authed = False
+            try:
+                cookie_authed, _ = self._check_provider_cookie_auth()
+            except Exception:
+                cookie_authed = False
+            if isinstance(st, dict):
+                body = str(st.get('bodyText') or '')
+                on_login_form = any(kw in body for kw in _LOGIN_PAGE_KEYWORDS)
+                seen_login_form = seen_login_form or on_login_form
+                if cloud_lobby_login_ready(st, cookie_authed=cookie_authed):
+                    self._keep_browser_on_login_wait = False
+                    logger.info('云游戏登录检查: 已登录，继续启动')
+                    self.stuck_record_clear()
+                    return st
+                if cloud_account_present(st, cookie_authed=cookie_authed):
+                    logger.info('云游戏登录检查: 已登录，等待大厅按钮出现')
+                    return self._await_lobby_button(st)
+                if (
+                    seen_login_form
+                    and not on_login_form
+                    and not reloaded_after_form
+                    and st.get('sessionTerminateCode') == 401
+                    and self._cdp is not None
+                ):
+                    reloaded_after_form = True
+                    logger.info('登录页已关闭，刷新一次大厅后再检查')
+                    try:
+                        self._cdp.call('Page.navigate', {'url': self.target_url})
+                    except Exception as e:
+                        logger.warning(f'刷新云游戏大厅失败: {type(e).__name__}: {e}')
+                    time.sleep(2.0)
+                    st = None
+                    continue
+            logger.info(
+                f'云游戏登录检查: 仍未登录，{int(LOGIN_RECHECK_SECONDS)} 秒后再检查'
+            )
+            self._sleep_login_recheck()
+            st = None
+            self.stuck_record_clear()
+
+    def _wait_lobby_auth(self) -> dict:
+        """Wait for the lobby to show an authenticated session, without closing the browser."""
+        deadline = time.monotonic() + 30.0
+        st = None
+        reason = None
+        while time.monotonic() < deadline:
+            time.sleep(0.6)
+            st = self._read_bridge_status()
+            if not isinstance(st, dict):
+                continue
+            try:
+                cookie_authed, _ = self._check_provider_cookie_auth()
+            except Exception:
+                cookie_authed = False
+            if st.get('sessionTerminateCode') == 401:
+                reason = '云游戏登录凭证已过期，请在当前浏览器窗口重新登录'
+                break
+            if cloud_lobby_login_ready(st, cookie_authed=cookie_authed):
+                return st
+            body = str(st.get('bodyText') or '')
+            if (
+                any(kw in body for kw in _LOGIN_PAGE_KEYWORDS)
+                and not st.get('hasToken')
+                and not cookie_authed
+            ):
+                reason = '云游戏尚未登录，请在当前浏览器窗口完成登录'
+                break
+        try:
+            cookie_authed, _ = self._check_provider_cookie_auth()
+        except Exception:
+            cookie_authed = False
+        if cloud_lobby_login_ready(st, cookie_authed=cookie_authed):
+            return st
+        if reason is None and cloud_account_present(st, cookie_authed=cookie_authed):
+            logger.info('云游戏已登录，大厅按钮还没出现，浏览器保持打开')
+            return self._await_lobby_button(st)
+        if reason is None:
+            reason = '云游戏尚未登录或登录已过期，请在当前浏览器窗口完成登录'
+        self._sync_session_meta(st if isinstance(st, dict) else None)
+        return self._await_manual_cloud_login(reason, st if isinstance(st, dict) else None)
+
+    def _await_lobby_button(self, st: dict | None = None) -> dict:
+        """Account is in, but「开始游戏」is not on screen yet. Keep this browser open."""
+        self._keep_browser_on_login_wait = True
+        logger.info('云游戏大厅还在加载，浏览器保持打开，每 2 秒检查一次开始按钮')
+        self.stuck_record_clear()
+        last_log = time.monotonic()
+        while True:
+            if self._login_wait_cancelled():
+                raise TaskStop('云游戏登录等待已取消')
+            if not self._browser_process_alive():
+                raise GameNotRunningError('等待大厅按钮时浏览器进程已退出')
+            if st is None:
+                st = self._read_bridge_status()
+            try:
+                cookie_authed, _ = self._check_provider_cookie_auth()
+            except Exception:
+                cookie_authed = False
+            if cloud_status_needs_login(st, cookie_authed=cookie_authed):
+                return self._await_manual_cloud_login('云游戏登录已失效，请在当前浏览器窗口重新登录', st)
+            if cloud_lobby_login_ready(st, cookie_authed=cookie_authed):
+                self._keep_browser_on_login_wait = False
+                logger.info('云游戏大厅已出现开始按钮，继续启动')
+                self.stuck_record_clear()
+                return st
+            now = time.monotonic()
+            if now - last_log >= 15.0:
+                body = str((st or {}).get('bodyText') or '').replace('\n', ' ')[:180]
+                logger.info(f'仍在等待开始按钮，页面: {body}')
+                last_log = now
+            time.sleep(2.0)
+            st = None
+            self.stuck_record_clear()
+
     def app_start(self) -> None:
         logger.hr('CloudWeb app start', level=2)
         cdp = self._ensure_browser()
@@ -488,41 +714,19 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
             self.click_record_clear()
             return
 
+        self._launch_cloud_stream()
+
+    def _launch_cloud_stream(self) -> None:
+        """Open the lobby and start the stream on the current browser. Never closes it for login."""
+        cdp = self._cdp
+        if cdp is None or not cdp.is_connected:
+            raise GameNotRunningError('Cloud game browser is not connected')
         logger.info(f'Navigating to {self.target_url} (provider={self.provider})')
         cdp.call('Page.navigate', {'url': self.target_url})
 
-        # Wait for lobby to mount and verify persistent credentials
-        deadline = time.monotonic() + 30.0
-        st = None
-        while time.monotonic() < deadline:
-            time.sleep(0.6)
-            try:
-                self._ensure_bridge()
-                st = self._eval('window.__apcBridge.status()')
-            except Exception:
-                continue
-            if not isinstance(st, dict):
-                continue
-            body = st.get('bodyText', '')
-            if st.get('sessionTerminateCode') == 401:
-                self._sync_session_meta(st)
-                raise RequestHumanTakeover('云游戏登录凭证已过期，请在 APC 的「云游戏登录」中重新登录')
-            if st.get('hasVideo') or any(lbl in body for lbl in _LOBBY_START_LABELS):
-                break
-            if (
-                any(kw in body for kw in ('手机号登录', '验证码登录', '密码登录', '扫码登录', '请登录'))
-                and not st.get('hasToken')
-                and not self._check_provider_cookie_auth()[0]
-            ):
-                self._sync_session_meta(st)
-                raise RequestHumanTakeover('云游戏尚未登录，请在 APC 的「云游戏登录」中完成登录后再启动')
-
-        cookie_authed, _ = self._check_provider_cookie_auth()
-        if not isinstance(st, dict) or (
-            not st.get('hasToken') and not cookie_authed and not st.get('hasVideo')
-        ):
-            self._sync_session_meta(st)
-            raise RequestHumanTakeover('云游戏尚未登录或登录已过期，请在 APC 的「云游戏登录」中完成登录')
+        # Wait for lobby to mount and verify persistent credentials.
+        # A missing or expired login keeps this browser open and rechecks once a minute.
+        st = self._wait_lobby_auth()
 
         # Persist user summary metadata and apply quality/fps preferences before launching stream
         meta = self._sync_session_meta(st)
@@ -541,17 +745,50 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
             logger.info(f'CloudWeb lobby dismissed: {clicked}')
             time.sleep(0.6)
 
-        # Click 开始游戏 / 云试玩 (skip if direct cloud stream URL already started streaming video)
+        # Click 开始游戏 / 云试玩 (skip if direct cloud stream URL already started streaming video).
+        # A missing button used to raise immediately, RestartGame then closed the browser.
         if not st.get('hasVideo'):
-            started = self._click_dom_text(_LOBBY_START_LABELS, exact=False)
-            if not started:
-                if self.provider == 'bilibili':
+            started = None
+            bili_tries = 0
+            last_log = 0.0
+            while not st.get('hasVideo'):
+                started = self._click_dom_text(_LOBBY_START_LABELS, exact=False)
+                if started:
+                    logger.info(f'CloudWeb clicked launch button: {started}')
+                    break
+                if self._login_wait_cancelled():
+                    raise TaskStop('云游戏登录等待已取消')
+                if not self._browser_process_alive():
+                    raise GameNotRunningError('等待开始按钮时浏览器进程已退出')
+                fresh = self._read_bridge_status()
+                if isinstance(fresh, dict):
+                    st = fresh
+                if st.get('hasVideo'):
+                    break
+                try:
+                    cookie_authed, _ = self._check_provider_cookie_auth()
+                except Exception:
+                    cookie_authed = False
+                if cloud_status_needs_login(st, cookie_authed=cookie_authed):
+                    st = self._await_manual_cloud_login(
+                        '云游戏尚未登录，请在当前浏览器窗口完成登录', st
+                    )
+                    continue
+                if not cloud_lobby_login_ready(st, cookie_authed=cookie_authed):
+                    st = self._await_lobby_button(st)
+                    continue
+                bili_tries += 1
+                if self.provider == 'bilibili' and bili_tries >= 5:
                     raise RequestHumanTakeover(
                         '当前 Bilibili 网页未显示网页云试玩按钮：请在「APC 设置 → 云游戏设置」填写您的 B站网页云试玩'
                         '直链，或将运行平台切换为「安卓模拟器」并在渠道包名中选择「B服云游戏（哔哩哔哩App云试玩）」'
                     )
-                raise GameNotRunningError('CloudWeb lobby start button not found')
-            logger.info(f'CloudWeb clicked launch button: {started}')
+                now = time.monotonic()
+                if now - last_log >= 15.0:
+                    body = str(st.get('bodyText') or '').replace('\n', ' ')[:180]
+                    logger.warning(f'没点到开始按钮，浏览器保持打开，稍后重试。页面: {body}')
+                    last_log = now
+                time.sleep(2.0)
 
         # Wait through node selection / queue / WebRTC negotiation until <video> streams 1280x720
         stream_deadline = time.monotonic() + 180.0
@@ -564,9 +801,19 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
             st = self._eval('window.__apcBridge.status()')
             if not isinstance(st, dict):
                 continue
-            if st.get('sessionTerminateCode') == 401:
+            body = str(st.get('bodyText') or '')
+            login_signal = st.get('sessionTerminateCode') == 401 or any(
+                kw in body for kw in _LOGIN_PAGE_KEYWORDS
+            )
+            if login_signal and cloud_status_needs_login(
+                st, cookie_authed=self._check_provider_cookie_auth()[0]
+            ):
                 self._sync_session_meta(st)
-                raise RequestHumanTakeover('云游戏登录凭证已过期，请在 APC 的「云游戏登录」中重新登录')
+                st = self._await_manual_cloud_login('云游戏登录凭证已过期，请在当前浏览器窗口重新登录', st)
+                stream_deadline = time.monotonic() + 180.0
+                if not st.get('hasVideo'):
+                    self._click_dom_text(_LOBBY_START_LABELS, exact=False)
+                continue
             if st.get('sessionTerminated') or st.get('fatalError'):
                 msg = st.get('sessionTerminateMsg') or st.get('fatalError') or 'session terminated'
                 raise GameNotRunningError(f'CloudWeb session terminated: {msg}')
@@ -672,6 +919,10 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
                 self._eval('window.__apcBridge && window.__apcBridge.releaseAll()', timeout=3.0)
             except Exception:
                 pass
+        if getattr(self, '_keep_browser_on_login_wait', False) and self.app_process_alive():
+            logger.warning('CloudWeb idle: 登录未完成，保持浏览器打开')
+            super().on_idle()
+            return
         if getattr(self.config, 'CloudGame_IdleExit', True) and self.app_process_alive():
             logger.info('CloudWeb idle: closing cloud session to save cloud time')
             self.app_stop()
@@ -712,9 +963,15 @@ class CloudWebDevice(StuckAndClickMixin, DeviceBase):
             # Check whether Welink is temporarily warming up keyframe, reconnecting, or terminated
             st = self._eval('window.__apcBridge ? window.__apcBridge.status() : null', timeout=5.0)
             if isinstance(st, dict):
-                if st.get('sessionTerminateCode') == 401:
+                if st.get('sessionTerminateCode') == 401 or cloud_status_needs_login(st):
                     self._sync_session_meta(st)
-                    raise RequestHumanTakeover('云游戏登录凭证已过期或账号在别处登录，请重新登录')
+                    self._await_manual_cloud_login(
+                        '云游戏登录凭证已过期或账号在别处登录，请在当前浏览器窗口重新登录',
+                        st,
+                    )
+                    if not self.app_is_running():
+                        self._launch_cloud_stream()
+                    continue
                 if st.get('sessionTerminated') or st.get('fatalError'):
                     msg = st.get('sessionTerminateMsg') or st.get('fatalError') or 'session terminated'
                     raise GameNotRunningError(f'CloudWeb session terminated: {msg}')

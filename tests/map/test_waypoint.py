@@ -180,6 +180,11 @@ class TestGoto:
         controller.step((0., 0.), 0.)
         assert controller.step((0.6, 0.), 0.3, local=False).action == 'release'
 
+    def test_global_fix_at_same_position_does_not_release(self):
+        controller = GotoController(Waypoint((40., 0.)))
+        controller.step((0., 0.), 0.)
+        assert controller.step((0.0, 0.0), 0.3, local=False).action == 'steer'
+
     def test_stuck_wall(self):
         wall = Wall((10., -50.), (10., 50.), jumpable=False)
         controller = GotoController(Waypoint((30., 0.)))

@@ -183,11 +183,39 @@
     "RadarRefresh": {
       "zh-CN": {
         "name": "切人刷新扫描 CD",
-        "help": "巡图骑行时在安全脱战且远离异色奇波的前提下，定时切换队友刷新 100 米「集中」扫描冷却，进一步提升刷闪效率。"
+        "help": "逛街时每 3 秒轮流换上一个候场队友。只在两种情况跳过：正在战斗，或人在已发现的异色/珍迹 40 米内。不看血量、飞行和体力，也不按「集中」。"
       },
       "en-US": {
         "name": "Swap Party to Refresh Scan CD",
-        "help": "Safely rotate active party member out of combat and away from shiny kibos to reset the 100 m scan cooldown during sweeps."
+        "help": "While strolling, swaps in a benched party member every 3 seconds. Skipped only in combat or within 40 m of a known special/rare kibo. HP, flight and stamina are ignored, and 集中 is not pressed."
+      }
+    },
+    "RareScan": {
+      "zh-CN": {
+        "name": "扫描珍迹",
+        "help": "打开后，进图时和之后每 30 分钟在大地图上找珍迹奇波。默认关闭。稀有奇波不在大地图上，逛街会在小地图上每 1 秒认一次，不受这个开关影响。"
+      },
+      "en-US": {
+        "name": "Scan Rare Kibo",
+        "help": "When on, looks for 珍迹奇波 on the big map at the start of a map and every 30 minutes. Off by default. 稀有奇波 is not on the big map; Stroll checks the minimap for it every second regardless of this switch."
+      }
+    },
+    "ResetProgress": {
+      "zh-CN": {
+        "name": "重置逛街记录",
+        "help": "清空已走路线、覆盖率和异色/珍迹计数，下次启动从新的一轮开始。已确认激活的传送点保留。逛街正在跑时会拒绝，请先停止。",
+        "option_i18n": {
+          "true": "重置逛街记录",
+          "false": "重置逛街记录"
+        }
+      },
+      "en-US": {
+        "name": "Reset Stroll Progress",
+        "help": "Clears the route, coverage and special/rare kibo count so the next start is a new sweep. Teleports already confirmed activated are kept. Refused while Stroll is running; stop it first.",
+        "option_i18n": {
+          "true": "Reset Stroll Progress",
+          "false": "Reset Stroll Progress"
+        }
       }
     }
   }

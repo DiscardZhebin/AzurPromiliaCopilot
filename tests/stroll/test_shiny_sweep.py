@@ -131,7 +131,7 @@ class TestFirstWaveDetection:
         import tasks.stroll.stroll as stroll_module
         from tests.stroll.test_task import FakeStroll
 
-        monkeypatch.setattr(stroll_module, 'image_save', lambda file, image: None)
+        monkeypatch.setattr(stroll_module, 'image_save', lambda file, image, **kwargs: None)
         monkeypatch.setattr(stroll_module, 'save_image', lambda image, file: None)
 
         # Case 1: no landings -> nothing swept -> first wave NOT falsely marked done
@@ -172,17 +172,19 @@ class TestRadarRefresh:
         stroll = _make_stroll(tmp_path)
         stroll.stroll_scan_at = (100.0, 200.0)
 
-        # First call taps SIDE_PORTRAITS[0] (slot 2) and resets stroll_scan_at
+        # First call taps SIDE_PORTRAITS[0] (slot 2) and does not force 集中
         assert stroll.stroll_radar_refresh(now=1000.0) is True
+        assert stroll.nav_mount_hud_grace_until == 1001.5
         assert stroll.device.clicks == [SIDE_PORTRAITS[0]]
-        assert stroll.stroll_scan_at is None
+        assert stroll.stroll_scan_at == (100.0, 200.0)
 
-        # Within cooldown -> skipped
-        assert stroll.stroll_radar_refresh(now=1005.0) is False
+        # Within the 3 s interval -> skipped
+        assert stroll.stroll_radar_refresh(now=1002.9) is False
+        assert stroll.nav_mount_hud_grace_until == 1001.5
         assert len(stroll.device.clicks) == 1
 
-        # After cooldown -> rotates to SIDE_PORTRAITS[1] (slot 3)
-        assert stroll.stroll_radar_refresh(now=1020.0) is True
+        # At 3 s -> rotates to SIDE_PORTRAITS[1] (slot 3)
+        assert stroll.stroll_radar_refresh(now=1003.0) is True
         assert stroll.device.clicks == [SIDE_PORTRAITS[0], SIDE_PORTRAITS[1]]
 
         # Force overrides cooldown (still rotates cleanly)
@@ -227,44 +229,15 @@ class TestRadarRefresh:
         assert stroll.stroll_radar_refresh(now=1000.0) is False
         assert stroll.device.clicks == []
 
-    def test_blocked_during_flight_takeoff_dismount_or_low_stamina(self, tmp_path):
-        # 1. Explicit takeoff flag
+    def test_flight_takeoff_and_low_stamina_do_not_block(self, tmp_path):
         s = _make_stroll(tmp_path)
         s._nav_takeoff = True
-        assert s.stroll_radar_refresh(now=1000.0) is False
-
-        # 2. Dismounting flag
-        s = _make_stroll(tmp_path)
         s._nav_dismounting = True
-        assert s.stroll_radar_refresh(now=1000.0) is False
-
-        # 3. Holding vertical flight button (FLY_UP / FLY_DOWN)
-        s = _make_stroll(tmp_path)
         s.joystick.action_point = (1070, 410)
-        assert s.stroll_radar_refresh(now=1000.0) is False
-
-        # 4. Mid-takeoff HUD transition (is_flying=True before nav_flying settles)
-        s = _make_stroll(tmp_path)
         s.nav_flying = False
         s.is_flying = lambda: True
-        assert s.stroll_radar_refresh(now=1000.0) is False
-
-        # 5. Pre-takeoff jump frame (FLY_UP visible while not yet flying)
-        s = _make_stroll(tmp_path)
-        s.nav_flying = False
-        s.is_flying = lambda: False
         s.is_fly_up_visible = lambda: True
-        assert s.stroll_radar_refresh(now=1000.0) is False
-
-        # 6. Steady aerial cruise with low stamina -> blocked
-        s = _make_stroll(tmp_path)
-        s.nav_flying = True
-        s.is_flying = lambda: True
         s.flight_stamina = lambda: 0.15
-        assert s.stroll_radar_refresh(now=1000.0) is False
-
-        # 7. Steady aerial cruise with healthy stamina -> allowed
-        s.flight_stamina = lambda: 0.85
         assert s.stroll_radar_refresh(now=1000.0) is True
         assert len(s.device.clicks) == 1
 
@@ -278,11 +251,11 @@ class TestRadarRefresh:
         s.team_active_slot = lambda sides=None: 1
         assert s.stroll_radar_refresh(now=1000.0) is False
 
-        # Top side slot downed (None HP), bottom healthy (0.9) -> picks bottom
+        # HP is ignored: the downed top slot is still the first in the rotation
         s.team_side_slots = lambda: [2, 3]
         s.team_side_hp = lambda: [None, 0.9]
         assert s.stroll_radar_refresh(now=1000.0) is True
-        assert s.device.clicks == [SIDE_PORTRAITS[1]]
+        assert s.device.clicks == [SIDE_PORTRAITS[0]]
 
 
 # ---------------------------------------------------------------------------

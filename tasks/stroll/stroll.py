@@ -9,9 +9,11 @@ Per map (planner.py, ground.py):
    The character rides along the lanes; with 集中 on it is used every SCAN_STEP metres on the way (a tap with the
    second finger while the joystick is held, the glow of the button confirms it), with 集中 off the disc is carried
    along as it is. Fights on the way are FieldCombat's (only what attacks: nothing is sought), dialogs and popups go
-   to the standard handling, nothing is gathered or opened. Special and rare kibo (异色 / 珍迹, the owner's rule) are
-   never attacked: the big map is looked at for them when a map starts and every KIBO_RESCAN seconds, each one is
-   logged and recorded in the census, and within PROTECTED_M of one a fight does not stop the walk, it rides on.
+   to the standard handling, nothing is gathered or opened. Special and rare kibo (稀有 / 珍迹, the owner's rule) are
+   never attacked. 稀有奇波 is read from the minimap on each navigation frame; it is not drawn on the big map.
+   珍迹奇波 is optional (Stroll.RareScan): the big map is opened for it when a map starts and every KIBO_RESCAN
+   seconds. Each one is logged and recorded in the census, and within PROTECTED_M of one a fight does not stop
+   the walk, it rides on.
 3. After every leg the progress is saved (ConfigFile 'stroll'): legs done, where 集中 was used, the fixes walked,
    the points not reached. A point the walk does not get to (stuck, no way, a lost fight) is logged with a masked
    capture, the leg goes on from its next point; when the plan is through, what the first round missed is planned
@@ -26,7 +28,9 @@ import json
 import math
 import os
 import time
+from pathlib import Path
 
+import cv2
 import numpy as np
 
 from alasio.base.image.imfile import image_save
@@ -58,6 +62,7 @@ from tasks.stroll.ground import (
 from tasks.stroll.planner import SCAN_STEP, StrollPlan, plan_key, plan_stroll
 from tasks.stroll.progress import LEG_DONE, REPLAN, StrollProgress
 from tasks.stroll.scan import SCAN_BUTTON, is_scan_fired
+from tasks.stroll.sightings import group_reports, map_reports, record_frame
 
 # Maps with walk grids, in the order they are swept
 STROLL_PLANES = (100000, 101000, 200000)
@@ -66,6 +71,8 @@ STROLL_DASHBOARD = {100000: 'StrollValley', 101000: 'StrollCity', 200000: 'Strol
 # "UID:xxxxxxxxxxx" at the bottom left of every page, blacked out in the captures of failed legs (as
 # dev_tools/collect.py does for the golden tests)
 UID_AREA = (100, 694, 240, 720)
+# Lossless but fast: do not block the navigation loop for high-compression PNG encoding.
+CAPTURE_PNG = [cv2.IMWRITE_PNG_COMPRESSION, 1]
 # Results of a leg besides LEG_DONE
 LEG_LOCKED = 'locked'
 # Metres a chest indicator reaches (world_entity_tips: 30 on the ground, 40 in the air)
@@ -105,15 +112,19 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
     STROLL_REJOIN = 30.
     # Points of a leg not reached before the leg is given up
     STROLL_LEG_FAILURES = 3
+    # Local trouble spots for this sweep only, not permanent obstacles on the walk grid.
+    STROLL_STUCK_RADIUS = 18.
     # Big map checks of a map that could not be read in a row before its other teleports are left unread
     STROLL_UNREAD = 2
     # Seconds between two looks for chest indicators on a walk, a look is about 40 ms
     CENSUS_LOOK = 2.
-    # Seconds between two looks for special kibo on the big map during a map (about a minute each): the server places
-    # and moves them
+    # Seconds between two looks for 珍迹奇波 on the big map during a map, when RareScan is on
     KIBO_RESCAN = 1800
+    # Only throttle negative diagnostic lines, not the HUD checks themselves.
+    SHINY_LOOK = 1.0
+    _shiny_guard_until = 0.
     # Minimum seconds between safe character-slot rotations to refresh the 100 m radar scan CD
-    RADAR_REFRESH_CD = 12.0
+    RADAR_REFRESH_CD = 3.0
     # Optional cap on hours after 04:00 UTC+8 for the first-wave window; None = eligible until completed today
     FIRST_WAVE_WINDOW_HOURS = None
 
@@ -128,6 +139,10 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
     @cached_property
     def stroll_census_timer(self):
         return Timer(self.CENSUS_LOOK)
+
+    @cached_property
+    def stroll_shiny_timer(self):
+        return Timer(self.SHINY_LOOK)
 
     # Where 集中 was last used (confirmed), None if not yet in this run
     stroll_scan_at = None
@@ -166,6 +181,11 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
     def stroll_radar_refresh_on(self):
         return bool(getattr(self.config.Stroll, 'RadarRefresh', False))
 
+    @property
+    def stroll_rare_scan(self):
+        # 珍迹奇波 on the big map. Off by default: 稀有奇波 is the minimap look, not this scan.
+        return bool(getattr(self.config.Stroll, 'RareScan', False))
+
     def stroll_is_first_wave(self, now=None, window_hours=None):
         """
         Identify whether the high-value post-04:00 UTC+8 daily first-wave (5x shiny rate) sweep
@@ -188,15 +208,12 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
 
     def stroll_radar_refresh(self, cooldown=None, now=None, force=False):
         """
-        Safe character-slot rotation helper during mount/aerial sweep to refresh the 100 m radar scan CD.
+        Rotate in a benched party member on a fixed interval.
 
-        Only taps a visible non-active side party slot portrait when ALL safety guards hold:
-        - cooldown elapsed (unless `force=True`)
-        - on `page_main` with a valid screenshot
-        - not in combat (no auto-fighting, field combat, or combo indicator)
-        - not within `PROTECTED_M` of a protected shiny/rare kibo (never risks swap-in tag skill damage)
-        - not flying mid-takeoff, actively holding vertical flight buttons, dismounting, or low flight stamina
-        - at least one non-active party slot is readable on the side HUD
+        Called on every position fix while strolling. A swap actually happens only when
+        RADAR_REFRESH_CD has elapsed, and only two situations skip it: combat, and standing
+        within PROTECTED_M of a special or rare kibo already on the census. HP, flight and
+        stamina are not checked. Does not press 集中.
 
         Never clicks attack, skill, or ultimate.
 
@@ -215,20 +232,6 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             return False
         if self.stroll_kibo_guard():
             return False
-        if getattr(self, '_nav_takeoff', False) or getattr(self, '_nav_dismounting', False):
-            return False
-        if getattr(self.joystick, 'action_point', None) is not None:
-            return False
-        flying_hud = self.is_flying()
-        nav_flying = bool(getattr(self, 'nav_flying', False))
-        if flying_hud != nav_flying:
-            return False
-        if not flying_hud and self.is_fly_up_visible():
-            return False
-        if flying_hud:
-            stamina = self.flight_stamina()
-            if stamina is not None and stamina < self.FLY_STAMINA_CLIMB_MIN:
-                return False
 
         sides = self.team_side_slots()
         active = self.team_active_slot(sides)
@@ -238,14 +241,8 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         ]
         if not candidates:
             return False
-        try:
-            side_hp = self.team_side_hp()
-        except Exception:
-            side_hp = []
-        healthy = [i for i in candidates if i < len(side_hp) and side_hp[i] is not None and side_hp[i] > 0.1]
-        pool = healthy or candidates
         start = self._stroll_radar_index % len(SIDE_PORTRAITS)
-        chosen = min(pool, key=lambda i: (i - start) % len(SIDE_PORTRAITS))
+        chosen = min(candidates, key=lambda i: (i - start) % len(SIDE_PORTRAITS))
         portrait = SIDE_PORTRAITS[chosen]
         if getattr(self.joystick, 'is_down', False):
             b = portrait.button
@@ -255,7 +252,7 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             self.device.click_record_remove(portrait)
         self._stroll_radar_index = (chosen + 1) % len(SIDE_PORTRAITS)
         self._stroll_radar_at = ts
-        self.stroll_scan_at = None
+        self.nav_mount_hud_grace_until = ts + 1.5
         logger.info(f'Stroll: radar refresh tapped slot {sides[chosen]} (side {chosen}, active={active})')
         return True
 
@@ -341,6 +338,17 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
                 })
         sightings.sort(key=lambda s: (-s['last_seen'], s['kind'], s['x'], s['z']))
 
+        # Keep the original 24 h protection-point counts for older readers. Sweep report IDs match
+        # the log and link to the first observation; do not expose screenshot paths or config names.
+        candidates = self.stroll_shiny_reports(pid)
+        reports = []
+        for index, track in enumerate(progress.planes.get(pid, {}).get('shiny_tracks', []), start=1):
+            px, pz, x, z, dx, dy, score = track['samples'][0]
+            reports.append({
+                'id': index, 'first_seen': track['first'], 'last_seen': track['last'],
+                'player': [px, pz] if px is not None else None, 'projection': [x, z] if x is not None else None,
+                'offset_px': [dx, dy], 'score': score, 'hits': len(track['samples']),
+            })
         existing_planes[str(pid)] = {
             'plane_id': pid,
             'plane_name': plane.cn if plane is not None else str(pid),
@@ -356,6 +364,9 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             'visited_cells': visited_cells,
             'scans_count': len(progress.scans(pid)),
             'sightings': sightings,
+            'sweep_shiny_count': len(candidates),
+            'sweep_shiny_candidates': [{'point': c['point'], 'ids': [i + 1 for i in c['ids']]} for c in candidates],
+            'sweep_shiny_reports': reports,
             'shiny_count': sum(1 for s in sightings if s['kind'] == 'special_kibo'),
             'rare_count': sum(1 for s in sightings if s['kind'] == 'rare_kibo'),
             'updated_at': ts,
@@ -484,6 +495,7 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
     def _stroll_on_position(self, position):
         """Record swept coverage, pulse 100 m 集中 radar, census nearby chests, and guard protected shinies."""
         if self.stroll_plane_id and position is not None and self.minimap.plane == self.stroll_plane_id:
+            self.stroll_shiny_look(position)
             self.stroll_progress.add_fix(self.stroll_plane_id, position)
             if self.stroll_radar_refresh_on:
                 self.stroll_radar_refresh()
@@ -493,6 +505,10 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
                 self.stroll_census_timer.reset()
                 self.stroll_census_look(position)
             self.stroll_kibo_meet(position)
+
+    def nav_no_fix(self):
+        if self.stroll_plane_id:
+            self.stroll_shiny_look(None)
 
     def nav_track_add(self, position):
         # Every fix of a walk: the walk grid learns it (MapControl), the sweep counts it and uses 集中 on the way
@@ -522,13 +538,16 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
 
     def stroll_kibo_scan(self, plane):
         """
-        The markers of special and rare kibo on the big map, into the census. A new one is logged for the owner and
-        the map is brought to it for a capture (UID masked); nothing is fought around it (stroll_kibo_guard).
+        珍迹奇波 on the big map, into the census, when RareScan is on. 稀有奇波 is not drawn there
+        (stroll_shiny_look reads it from the minimap). A new one is logged and the map is brought to it
+        for a capture (UID masked); nothing is fought around it (stroll_kibo_guard).
 
         Pages:
             in: Any
             out: page_main
         """
+        if not self.stroll_rare_scan:
+            return
         census = self.stroll_census
         since = time.time() - KIBO_FRESH
         # All the icons: a marker is named by the one it matches best, a kibo icon alone would name other markers
@@ -558,15 +577,224 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         self.stroll_kibo_dashboard()
         self.ui_goto_main()
 
+    def stroll_shiny_look(self, position, *, departing=False):
+        """Check the existing frame before any tap. A missing fix must not veto an alert."""
+        from tasks.map.minimap.shiny import scan_minimap_special
+        from tasks.map.resource.resource import load_map
+        from module.notify import notify_shiny
+
+        scan = scan_minimap_special(self.device.image)
+        if scan.hits or departing or self.stroll_shiny_timer.reached():
+            self.stroll_shiny_timer.reset()
+            self._log_shiny_scan(scan)
+        pid = self.stroll_plane_id
+        progress = self.stroll_progress
+        if not scan.hits:
+            # A blink (cloud compression / radar pulse) need not end the sighting.
+            # record_frame checks elapsed time, motion and one-to-one identity on return.
+            return
+        plane = MapPlane.find(pid)
+        plane_name = plane.cn if plane is not None else str(pid)
+        now = time.time()
+        samples = []
+        try:
+            # Never use the last cached fix for a new screenshot before teleporting.
+            if departing and self.minimap.plane == pid:
+                position = self.minimap.update(self.device.image, rotation=False).position
+            if position is not None:
+                mp = load_map(pid)
+                u, v = mp.world_to_image(*position[:2])
+                for dx, dy, score in scan.hits:
+                    x, z = mp.image_to_world(u + dx, v + dy)
+                    samples.append([float(a) for a in (*position[:2], x, z, dx, dy, score)])
+        except Exception as error:
+            logger.warning(f'异色奇波定位失败，仍然记录并提醒: {error}')
+            samples = []
+        if not samples:
+            samples = [[None] * 4 + list(hit) for hit in scan.hits]
+        # The outermost HUD projections can be just beyond the 40 m census guard.
+        self._shiny_guard_until = max(self._shiny_guard_until, now + (10 if samples[0][0] is None else 2))
+        state = progress.plane(pid)
+        if 'shiny_tracks' not in state:
+            # An older version may already have reported some icons before a resume.
+            rows = self.stroll_census.rows(pid, 'special_kibo', since=progress.started)
+            state['shiny_legacy'] = [r[1:3] for r in rows]
+            state['shiny_arrow_mask'] = True
+        tracks = state.setdefault('shiny_tracks', [])
+        fresh = record_frame(tracks, samples, now, state.setdefault('shiny_active', []))
+        for sample in samples:
+            if sample[0] is not None:
+                self.stroll_census.add(pid, 'special_kibo', sample[2:4], now=now)
+        if not fresh:
+            return
+        # Keep the alert immediate, retain one HUD/minimap frame for each new icon,
+        # and save only a marked big map between legs. The HUD shot is the frame
+        # that produced the detection, so it preserves the minimap evidence used
+        # during later threshold/debugging work.
+        for i in fresh:
+            track = tracks[i]
+            px, pz, x, z, dx, dy, score = track['samples'][0]
+            if not track.get('minimap_shot'):
+                if x is not None:
+                    shot_name = f'{pid}_{x:.0f}_{z:.0f}_special_kibo_minimap'
+                else:
+                    shot_name = f'{pid}_unlocated_{i + 1}_special_kibo_minimap'
+                track['minimap_shot'] = self.stroll_capture(shot_name) or ''
+            if x is not None:
+                track['map_pending'] = True
+            where = f'玩家 ({px:.0f}, {pz:.0f})，图标投影 ({x:.0f}, {z:.0f})' if x is not None else '未定位，暂无法标图'
+            detail = f'{where}，小地图偏移 ({dx:.0f}, {dy:.0f}) px，贴边图标只表示方向'
+            logger.warning(f'发现异色奇波 #{i + 1} {plane_name} {detail}，匹配 {score:.2f}')
+            notify_shiny(self.config, label='异色奇波', plane=plane_name if x is not None else '',
+                         position=(x, z) if x is not None else None, action=detail,
+                         deduplicate=False)
+        self.stroll_census.save()
+        progress.save()
+        self.stroll_kibo_dashboard()
+
+    def stroll_shiny_maps(self):
+        """Batch pending map shots between legs, never while the joystick is held."""
+        state = self.stroll_progress.plane(self.stroll_plane_id)
+        tracks = state.get('shiny_tracks', [])
+        if not any(t.get('map_pending') for t in tracks):
+            return
+        pending = {}
+        superseded = set()
+        for report in map_reports(tracks):
+            members = [tracks[i] for i in report['ids']]
+            queue = [t for t in members if t.get('map_pending')]
+            if not queue:
+                continue
+            saved = [t for t in members if t.get('map_shot')]
+            best = next((t for t in saved if t.get('map_fitted')), None)
+            if not best and saved and not report['fitted']:
+                best = saved[0]
+            if best:
+                # Later passes can join two previously independent pins.
+                for track in saved:
+                    if track['map_shot'] != best['map_shot']:
+                        superseded.add(track.pop('map_shot'))
+                        track.pop('map_fitted', None)
+                for track in queue:
+                    track.pop('map_pending')
+                continue
+            point = tuple(report['point'])
+            pending.setdefault(point, []).append((members, queue, report['fitted']))
+        if pending:
+            shots = self.stroll_shiny_pin(list(pending))
+            for point, groups in pending.items():
+                for members, queue, fitted in groups:
+                    shot = shots.get(point)
+                    if shot:
+                        # Keep the original projection until the better photo succeeds.
+                        for track in members:
+                            if track.get('map_shot'):
+                                superseded.add(track.pop('map_shot'))
+                                track.pop('map_fitted', None)
+                        queue[0].update(map_shot=shot, map_fitted=fitted)
+                    for track in queue:
+                        if not shot and not track.get('map_retry'):
+                            track['map_retry'] = True
+                        else:
+                            track.pop('map_pending')
+        self.stroll_progress.save()
+        superseded.difference_update(t.get('map_shot') for t in tracks)
+        for path in superseded:
+            self._archive_shiny_map(path)
+
+    def _archive_shiny_map(self, path):
+        """Only retire this map's own superseded photos; never overwrite a backup."""
+        photo = Path(path)
+        if (photo.parent != Path(self.stroll_capture_dir('special_kibo'))
+                or not photo.match(f'????????_??????_{self.stroll_plane_id}_*_*_special_kibo_map.png')
+                or not photo.is_file() or photo.is_symlink()):
+            return
+        backup = Path(self.stroll_capture_dir('other')) / 'superseded' / photo.name
+        try:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            if not backup.exists():
+                photo.rename(backup)
+        except OSError as error:
+            logger.warning(f'旧版定位截图归档失败，保留原图: {error}')
+
+    def stroll_shiny_pin(self, positions):
+        """
+        Centre the big map on each new 稀有奇波 and save that view with a mark at the coordinate.
+        The game draws no icon for it. Returns to the world HUD either way.
+
+        Args:
+            positions (list[tuple[float, float]]): World (x, z)
+
+        Returns:
+            dict[tuple[float, float], str]: Saved file per position that made it onto the map
+        """
+        from tasks.map.bigmap.bigmap import BigmapUnavailable
+
+        shots = {}
+        try:
+            self.bigmap_open()
+        except BigmapUnavailable as error:
+            logger.warning(f'稀有奇波大地图没打开: {error}')
+            self.ui_goto_main()
+            return shots
+        try:
+            prior = None
+            for x, z in positions:
+                # A view left from an earlier map is not where this one is open.
+                point = self.bigmap_goto((x, z), prior=prior)
+                prior = self.view
+                if point is None:
+                    logger.warning(f'稀有奇波大地图没对上 ({x:.0f}, {z:.0f})')
+                    continue
+                name = f'{self.stroll_plane_id}_{x:.0f}_{z:.0f}_special_kibo_map'
+                try:
+                    shots[(x, z)] = self.stroll_capture(name, mark=point) or ''
+                except OSError as error:
+                    logger.warning(f'稀有奇波大地图截图失败: {error}')
+                    continue
+                logger.info(f'稀有奇波大地图: ({x:.0f}, {z:.0f}) 标记在屏幕 ({point[0]:.0f}, {point[1]:.0f})')
+        finally:
+            self.ui_goto_main()
+        return shots
+
+    def _log_shiny_scan(self, scan):
+        """One line per look, so a test next to a 稀有奇波 shows the score even when it is rejected."""
+        from tasks.map.minimap.shiny import SHINY_GOLD, SHINY_PRECISION, SHINY_RECALL
+
+        if scan.reason == 'no_image':
+            logger.info('稀有奇波检查: 没有画面')
+            return
+        if scan.reason == 'bad_size':
+            w, h = scan.shape
+            logger.info(f'稀有奇波检查: 画面 {w}x{h}，不是 1280x720，小地图对不上')
+            return
+        if scan.reason == 'crop' or scan.best is None:
+            logger.info('稀有奇波检查: 小地图区域超出画面')
+            return
+        dx, dy, recall, distance = scan.best
+        where = (f'紫色身体 {recall:.2f}，黄色底座 {scan.gold:.2f}，纯净 {scan.precision:.2f}，'
+                 f'距中心 {distance:.0f}px (dx={dx:.0f}, dy={dy:.0f})')
+        if scan.hits:
+            logger.info(f'稀有奇波检查: 通过 {len(scan.hits)} 个 (dx, dy, 紫色身体) {scan.hits}')
+            return
+        if recall < SHINY_RECALL:
+            why = f'紫色身体未到 {SHINY_RECALL:.2f}'
+        elif scan.gold < SHINY_GOLD:
+            why = f'没有黄色底座（需要 {SHINY_GOLD:.2f}）'
+        elif scan.precision < SHINY_PRECISION:
+            why = f'周围紫色太杂（纯净需要 {SHINY_PRECISION:.2f}）'
+        else:
+            why = '未通过'
+        logger.info(f'稀有奇波检查: {where}，{why}')
+
     def stroll_kibo_meet(self, position):
-        """Passing a special kibo of the census: the HUD captured once (UID masked), a frame of it for the owner"""
-        row = self.stroll_census.near(self.stroll_plane_id, position, PROTECTED_KINDS, PROTECTED_M,
+        """Notify on approach without saving another picture of an already mapped marker."""
+        row = self.stroll_census.near(self.stroll_plane_id, position, ('rare_kibo',), PROTECTED_M,
                                       since=time.time() - KIBO_FRESH)
         if row is None or id(row) in self.stroll_kibo_met:
             return
         self.stroll_kibo_met.add(id(row))
         logger.info(f'Stroll: passing the {KIBO_NAMES[row[0]]} at ({row[1]:.0f}, {row[2]:.0f})')
-        shot = self.stroll_capture(f'{self.stroll_plane_id}_{row[1]:.0f}_{row[2]:.0f}_{row[0]}_met') or ''
         from module.notify import notify_shiny
         plane_obj = MapPlane.find(self.stroll_plane_id)
         notify_shiny(
@@ -574,14 +802,52 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             label=KIBO_NAMES[row[0]],
             plane=plane_obj.cn if plane_obj is not None else str(self.stroll_plane_id),
             position=(row[1], row[2]),
-            action='巡图经过目标附近，已零攻击绕行保护并留存打码截图',
-            screenshot=shot,
+            action='巡图经过目标附近，已零攻击绕行保护',
         )
 
+    def stroll_review_shiny(self):
+        """On a mid-sweep upgrade, recheck old arrow-area shots once. Preserve all raw IDs and guards."""
+        from tasks.map.minimap.shiny import scan_minimap_special
+        from tasks.map.resource.const import ARROW_RADIUS
+
+        folder = self.stroll_capture_dir('special_kibo')
+        for pid, state in self.stroll_progress.planes.items():
+            if state.get('shiny_arrow_mask'):
+                continue
+            excluded = 0
+            for track in state.get('shiny_tracks', []):
+                # Only review tracks confined to the arrow edge. A missing screenshot,
+                # a surviving icon or any fix away from the arrow keeps the candidate.
+                if any(math.hypot(*s[4:6]) > ARROW_RADIUS + 5 for s in track['samples']):
+                    continue
+                path = os.path.join(folder, os.path.basename(track.get('shot', '')))
+                if not os.path.isfile(path):
+                    continue
+                image = cv2.imread(path)
+                if image is None:
+                    continue
+                scan = scan_minimap_special(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+                if not scan.reason and not scan.hits:
+                    track['arrow_only'] = True
+                    excluded += 1
+            state['shiny_arrow_mask'] = True
+            if excluded:
+                logger.info(f'异色奇波复核 {pid}: 排除玩家箭头误报 {excluded} 段，原始截图和记录保留')
+
+    def stroll_shiny_reports(self, pid):
+        progress = self.stroll_progress
+        state = progress.planes.get(pid, {})
+        if 'shiny_tracks' not in state:
+            rows = self.stroll_census.rows(pid, 'special_kibo', since=progress.started)
+            return [{'point': r[1:3], 'ids': []} for r in rows]
+        legacy = [{'point': p, 'ids': []} for p in state.get('shiny_legacy', [])]
+        return legacy + group_reports(state['shiny_tracks'])
+
     def stroll_kibo_dashboard(self):
-        """Special and rare kibo seen in this sweep, on every map"""
-        census, started = self.stroll_census, self.stroll_progress.started
-        count = sum(len(census.rows(plane, kind, since=started)) for plane in census.planes for kind in PROTECTED_KINDS)
+        """Count sweep candidates, not the denser set of fight-protection points."""
+        census, progress = self.stroll_census, self.stroll_progress
+        count = sum(len(self.stroll_shiny_reports(pid)) + len(census.rows(pid, 'rare_kibo', since=progress.started))
+                    for pid in census.planes.keys() | progress.planes.keys())
         self.config.StrollSpecialKibo.set(count)
 
     def stroll_kibo_guard(self):
@@ -590,6 +856,8 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             bool: If a special or rare kibo was seen within PROTECTED_M of the character in the last KIBO_FRESH
                 seconds: nothing is fought here, the walk rides on, away
         """
+        if self.stroll_plane_id and time.time() < self._shiny_guard_until:
+            return True
         position = self.minimap.position
         if not self.stroll_plane_id or self.minimap.plane != self.stroll_plane_id or position is None:
             return False
@@ -693,6 +961,21 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         stop = RouteStop(position=tuple(position[:2]), kind='stroll')
         return self.route_walk(list(via), stop, threshold=self.STROLL_ARRIVE)
 
+    def stroll_shiny_now(self, reason):
+        """
+        One minimap look before the big map opens. Teleport and world goto leave the world HUD, so a 稀有奇波
+        on screen would otherwise never be checked.
+
+        Args:
+            reason (str): Why this look is happening, written on the log line
+        """
+        if not self.stroll_plane_id:
+            return
+        logger.info(f'稀有奇波检查: {reason}，先看小地图')
+        self.ui_goto_main()
+        self.device.screenshot()
+        self.stroll_shiny_look(None, departing=True)
+
     def stroll_join(self, plane, leg):
         """
         Get to where a leg's way starts: its teleport, or the end of the leg before (where the character should be).
@@ -701,6 +984,8 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             list | str: The via points to the first stop from here, LEG_LOCKED if the teleport is not activated,
                 'lost' if the character is not found on the map
         """
+        # Look while the world HUD is still up. A teleport opens the big map and the icon is gone.
+        self.stroll_shiny_now('离开当前地点前')
         if leg.teleport:
             teleport = Teleport.instances[leg.teleport]
             if not self.teleport(teleport):
@@ -727,6 +1012,39 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
             return 'lost'
         return []
 
+    def _stroll_via(self, start, via, stop, failed):
+        """Replace a previously failed ground approach with a short flight to its exit.
+
+        Only mesh via points can be removed, never a sweep stop. The controller checks the
+        actual flight path again and can replan on the ground if takeoff is refused.
+        """
+        if not via or not failed or start is None or not self.nav_fly_allowed():
+            return list(via)
+        points = [*via, stop]
+        kept = []
+        i = 0
+        while i < len(via):
+            point = points[i]
+            # Never detach a jump or pad that we're keeping from its intended landing.
+            if not kept or getattr(kept[-1], 'kind', None) not in self.LINK_HOLD:
+                spot = next((p for p in failed if distance(point, p) <= self.STROLL_STUCK_RADIUS), None)
+                if spot is not None:
+                    j = i + 1
+                    while j < len(via) and distance(points[j], spot) <= self.STROLL_STUCK_RADIUS:
+                        j += 1
+                    entry, exit_point = kept[-1] if kept else start, points[j]
+                    if (getattr(exit_point, 'kind', None) not in self.LINK_HOLD
+                            and self.FLY_RESUME_MIN <= distance(entry, exit_point) <= 65.
+                            and self._should_fly_shortcut(entry, exit_point, None)):
+                        logger.info(f'Stroll: fly past previous stuck spot {spot}, bypass {j - i} ground points')
+                        if j < len(via):
+                            kept.append(exit_point)  # Adjacent trouble spots must not merge into one long shortcut.
+                        i = j + 1
+                        continue
+            kept.append(point)
+            i += 1
+        return kept
+
     def stroll_leg(self, plane, leg):
         """
         Walk a leg: its teleport or the way on, then along its points in one walk (the mount stays on, 集中 on the way).
@@ -739,22 +1057,31 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         if isinstance(via, str):
             return via
         stops = leg.stops
-        k, failures = 0, 0
+        k, failures = 0, []
         while k < len(stops):
-            points = via + [stops[k].position]
+            failed = self.stroll_progress.failed(plane.id)
+            points = self._stroll_via(self.minimap.position, via, stops[k].position, failed) + [stops[k].position]
             for stop in stops[k + 1:]:
-                points += list(stop.via) + [stop.position]
+                points += self._stroll_via(points[-1], stop.via, stop.position, failed) + [stop.position]
             result = self.stroll_walk(plane, points[:-1], points[-1])
             if result == 'arrive':
                 return LEG_DONE
             here = self.minimap.position
             self.stroll_failed(plane, here or stops[k].position, result)
-            failures += 1
-            if result == 'lost' or here is None or failures >= self.STROLL_LEG_FAILURES:
+            if result == 'lost' or here is None:
+                return result
+            if any(distance(here, p) <= self.STROLL_STUCK_RADIUS for p in failures):
+                logger.info(f'Stroll: stuck twice near {here}, rejoin next leg by teleport')
+                return result
+            failures.append(here)
+            if len(failures) >= self.STROLL_LEG_FAILURES:
                 return result
             # On from the point after the one nearest to where the walk stopped, the walk plans its way there
             nearest = min(range(k, len(stops)), key=lambda n: distance(here, stops[n].position))
             k, via = nearest + 1, []
+            # The last stop itself failed. Do not count it as reached or walk on from a false origin.
+            if k == len(stops):
+                return result
         return LEG_DONE
 
     def stroll_failed(self, plane, position, result):
@@ -763,18 +1090,47 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         self.stroll_progress.add_failed(plane.id, position)
         self.stroll_capture(f'{plane.id}_{position[0]:.0f}_{position[1]:.0f}_{result}')
 
-    def stroll_capture(self, name):
-        """The screenshot to log/stroll/<time>_<name>.png, the UID masked"""
+    @staticmethod
+    def stroll_capture_dir(name):
+        """
+        log/stroll/shiny for a 稀有/珍迹 find, log/stroll/other for stuck, plan and run shots.
+        """
+        shiny = 'special_kibo' in name or 'rare_kibo' in name
+        return os.path.join(str(env.PROJECT_ROOT), 'log', 'stroll', 'shiny' if shiny else 'other')
+
+    def stroll_capture(self, name, mark=None):
+        """
+        The screenshot to log/stroll/shiny or log/stroll/other, the UID masked.
+
+        Args:
+            mark (tuple[float, float] | None): Screen pixel to ring. Used on a big-map shot of a 稀有奇波,
+                which the game itself does not mark.
+        """
         image = self.device.image
         if image is None:
             return ''
         image = image.copy()
         x1, y1, x2, y2 = UID_AREA
         image[y1:y2, x1:x2] = 0
-        file = os.path.join(str(env.PROJECT_ROOT), 'log', 'stroll', f'{time.strftime("%Y%m%d_%H%M%S")}_{name}.png')
+        if mark is not None:
+            self._mark_map_point(image, mark)
+        file = os.path.join(self.stroll_capture_dir(name), f'{time.strftime("%Y%m%d_%H%M%S")}_{name}.png')
         os.makedirs(os.path.dirname(file), exist_ok=True)
-        image_save(file, image)
+        image_save(file, image, encode=CAPTURE_PNG)
         return file
+
+    @staticmethod
+    def _mark_map_point(image, point):
+        """A ring and cross on a saved big-map shot. The array is RGB."""
+        x, y = int(round(point[0])), int(round(point[1]))
+        height, width = image.shape[:2]
+        if not (0 <= x < width and 0 <= y < height):
+            return
+        pink, gold = (255, 70, 190), (255, 220, 60)
+        cv2.circle(image, (x, y), 22, pink, 3)
+        cv2.line(image, (x - 30, y), (x + 30, y), pink, 2)
+        cv2.line(image, (x, y - 30), (x, y + 30), pink, 2)
+        cv2.circle(image, (x, y), 5, gold, -1)
 
     """
     A map
@@ -785,6 +1141,15 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         if deadline is None:
             return False
         return deadline.reached() if isinstance(deadline, Timer) else time.time() >= deadline
+
+    def _stroll_reach_share(self, plane, teleports):
+        """Part of the ground within reach of the account's landings that this sweep has actually flown."""
+        radius, scan = self.stroll_radius, self.stroll_scan
+        swept = self.stroll_progress.swept(plane.id, radius, scan)
+        ground = map_ground(plane)
+        reach = account_reach(plane, teleports)
+        in_reach = ground.ground & ground.within(reach.walkable, radius)
+        return ground.share(swept, in_reach)
 
     def stroll_map(self, plane, deadline=None, initial_scan=True):
         """
@@ -804,6 +1169,10 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
         if teleports and initial_scan:
             self.stroll_kibo_scan(plane)
         self.stroll_plane_id = plane.id
+        self.nav_keep_mounted = True
+        self.nav_fly_low_cruise = True
+        logger.info('Stroll: stay mounted, cruise 25m above the ground, cap 40m, '
+                    'lookahead 18m; a 100m sphere still reaches the lanes')
         try:
             while not progress.is_done(plane.id):
                 if self._deadline_reached(deadline):
@@ -830,6 +1199,7 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
                         # A landing of the plan is not activated: plan what is left without it
                         teleports = [t for t in teleports if t.id != leg.teleport]
                         break
+                    self.stroll_shiny_maps()
                     self.stroll_dashboard(plane)
                     if getattr(self.config, 'task', '') and self.config.task_switched():
                         self.config.task_stop()
@@ -844,11 +1214,28 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
                     if {t.id for t in teleports} - before:
                         logger.info(f'Stroll {plane.cn}: more teleports activated, plan what is left with them')
                         continue
+                    state = progress.plane(plane.id)
+                    reached = self._stroll_reach_share(plane, teleports)
+                    # Two rounds used to stop at ~76% of the ground that can be reached. One more pass, once.
+                    if state['round'] >= REPLAN and reached < 0.90 and not state.get('extra_round'):
+                        state['extra_round'] = True
+                        state['plan'] = None
+                        state['key'] = ''
+                        state['legs'] = {}
+                        progress.save()
+                        logger.info(
+                            f'Stroll {plane.cn}: reachable coverage {reached:.0%}, '
+                            f'not done, one more round'
+                        )
+                        continue
                     progress.next_round(plane.id)
                     progress.save()
                     if progress.plane(plane.id)['round'] == REPLAN:
                         logger.info(f'Stroll {plane.cn}: plan what the first round missed')
         finally:
+            self.nav_keep_mounted = False
+            self.nav_fly_low_cruise = False
+            self.nav_mount_hud_grace_until = 0.
             self.stroll_plane_id = 0
         self.stroll_report(plane, teleports)
         return True
@@ -882,11 +1269,21 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
                                    f'given up {state.get("given_up", 0)}, points not reached {len(state["failed"])}')
         logger.attr('StrollGaps', areas)
         census, started = self.stroll_census, progress.started
-        kibo = [row for kind in PROTECTED_KINDS for row in census.rows(plane.id, kind, since=started)]
-        logger.attr('StrollCensus', f'chests seen: {len(census.rows(plane.id, "chest"))}, special kibo seen: '
-                                    f'{len(kibo)}, never attacked')
-        for kind, x, z, *_ in kibo:
+        rare = census.rows(plane.id, 'rare_kibo', since=started)
+        reports = self.stroll_shiny_reports(plane.id)
+        tracks = state.get('shiny_tracks', [])
+        logger.attr('StrollCensus', f'异色候选 {len(reports)} 组（本轮新记录 {len(tracks)} 段，'
+                                    f'{sum(len(t["samples"]) for t in tracks)} 次命中），珍迹 {len(rare)}，'
+                                    f'宝箱 {len(census.rows(plane.id, "chest"))}，奇波零攻击')
+        for report in reports:
+            ids = [i + 1 for i in report['ids']]
+            point = report['point']
+            where = f'({point[0]:.0f}, {point[1]:.0f})' if point else '未定位，无大地图标记'
+            source = '多方向估计' if report.get('fitted') else '图标投影' if ids else '旧版记录'
+            logger.info(f'异色奇波 {source} {where}，原始记录 {ids}')
+        for kind, x, z, *_ in rare:
             logger.info(f'{KIBO_NAMES[kind]} at ({x:.0f}, {z:.0f})')
+        self.stroll_kibo_dashboard()
         nodes = star_nodes(plane)
         for region in sorted(reach.fogged):
             area = ground.area((ground.region == region) & ground.ground & ~swept)
@@ -918,21 +1315,41 @@ class Stroll(FieldWorldGuard, FieldCombat, World):
                           scans=progress.scans(plane.id))
 
     def stroll_image(self, plane, plan, teleports, kind, **kwargs):
-        """Debug image of a plan or a run, log/stroll/<time>_<plane>_<kind>.png"""
+        """Debug image of a plan or a run, log/stroll/other/<time>_<plane>_<kind>.png"""
         try:
             image = draw_plan(plan, teleports, **kwargs)
         except Exception as e:
             logger.warning(f'Stroll image: {e}')
             return
         name = time.strftime('%Y%m%d_%H%M%S')
-        save_image(image, os.path.join(str(env.PROJECT_ROOT), 'log', 'stroll', f'{name}_{plane.id}_{kind}.png'))
+        folder = self.stroll_capture_dir(f'{plane.id}_{kind}')
+        save_image(image, os.path.join(folder, f'{name}_{plane.id}_{kind}.png'))
 
     @alasio_task('Stroll')
     def run(self):
         progress = self.stroll_progress
-        if not progress.running:
+        now = time.time()
+        if progress.running and progress.needs_daily_reset(now):
+            previous_day = server_date(progress.started)
+            current_day = server_date(now)
+            logger.info(
+                f'Stroll: unfinished sweep is from server day {previous_day}, '
+                f'new day is {current_day} (04:00 UTC+8); reset daily coverage'
+            )
+            progress.start(self.stroll_radius, self.stroll_scan, now=now)
+            self.config.StrollSpecialKibo.set(0)
+            with self.config.batch_set():
+                for name in STROLL_DASHBOARD.values():
+                    group = getattr(self.config, name)
+                    group.Value = 0
+                    group.Time = getnow()
+        elif not progress.running:
             logger.info('Stroll: a new sweep')
             progress.start(self.stroll_radius, self.stroll_scan)
+            self.config.StrollSpecialKibo.set(0)
+        else:
+            self.stroll_review_shiny()
+            self.stroll_kibo_dashboard()
         if self.stroll_is_first_wave():
             logger.info('Stroll: 04:00 first-wave 5x shiny sweep active')
         progress.radius, progress.scan = self.stroll_radius, self.stroll_scan

@@ -1,38 +1,36 @@
 """
-Elites (头目) of the open world, for the quests that count defeated elites and bosses: the daily
-击败或星结1只头目或特异体奇波 and the weekly 击败或星结3只头目或特异体奇波 of the activity page, and the battle pass
-挑战或星结3只特异体奇波. All three are condition 15014 DefeatEnemyInEliteOrBossType, each elite counts for each.
-
-What counts is found out on the activity page, the quests are often done already: the boss of a 危机讨伐 counts
-as well. The elites stand where the game data puts them (select_targets bosses), come back 60 s after their fight
+Fight open-world elites (头目) until the configured daily count is reached; 0 means unlimited.
+Only successful defeats or catches count. Activity quests do not determine or confirm the target count.
+The elites stand where the game data puts them (select_targets bosses), come back 60 s after their fight
 (spawnerReborn 6|60), start their fight within 3 m (enterBattleRange) and can be left by running 20 m away.
 
 Not targets: the 未知气息 markers of the big map. A 未知气息·头目 is a tribe camp challenge (挑战目标 清理部落内的奇波
 0/3, 寻找奇波宝物 0/1) with an elite among its groups; a 未知气息·影 showed a red aura and nothing to fight (live
-12-02 / 12-03). The fixed elites are many (10 on 新芽山谷) and always there.
+12-02 / 12-03). There are 10 fixed elites on 新芽山谷 and 8 on 弗利斯城邦.
 """
 import math
 
+from alasio.base.scheduler.scheduler import interruptable_sleep
 from alasio.base.scheduler.task_entry import alasio_task
 from alasio.logger import logger
 
 from tasks.combat.boss_catch import BossCatchMixin, is_boss_catchable
 from tasks.combat.field import FIELD_RETREAT_HP, FIELD_SWITCH_HP, FieldCombat, FieldWorldGuard
-from tasks.daily.activity import ActivityUI
 from tasks.kibo.catch import KiboCatchUI
+from tasks.map.keywords import MapPlane
 from tasks.map.route.planner import RoutePlan, plan_route
 from tasks.map.route.record import RouteRecord
 from tasks.map.route.target import select_targets
 from tasks.map.world.world import DONE, FAILED, World
 from tasks.world.keywords import WorldBoss
 
-# Maps whose elites are fought, 新芽山谷
-WORLD_FIGHT_PLANES = (100000,)
-# Quests of the activity page that count defeated elites and bosses, by tab
-WORLD_FIGHT_QUESTS = {'daily': 'ActivityQuest_11', 'weekly': 'ActivityQuest_1009'}
 # Seconds of a leg: running at about 6 m/s, a teleport, a fight
 TELEPORT_SECONDS = 20.
 FIGHT_SECONDS = 60.
+# Split long approaches before detours (森境鹿 → 蓝羽西格尼 can turn into a 1.37 km leg).
+LEG_LENGTH = 700.
+# Elite spawnerReborn 6|60, independent of the route-time estimate above
+RESPAWN_SECONDS = 60
 # An elite guards 20 m around its spawner (domainRange): a fight this close on the way may be the elite's
 ELITE_DOMAIN = 20.
 
@@ -68,7 +66,7 @@ def elite_elements(target):
     return boss.element if boss is not None else ()
 
 
-class WorldFight(BossCatchMixin, FieldWorldGuard, FieldCombat, World, ActivityUI, KiboCatchUI):
+class WorldFight(BossCatchMixin, FieldWorldGuard, FieldCombat, World, KiboCatchUI):
     # Elites start their fight within 3 m, a walk blocked closer than 12 m fights from there
     STOP_THRESHOLD = 3.
     STOP_BLOCKED = 12.
@@ -76,40 +74,13 @@ class WorldFight(BossCatchMixin, FieldWorldGuard, FieldCombat, World, ActivityUI
     world_fight_need = 0
     world_fight_wins = 0
     world_fight_no_cards = False
+    world_fight_interrupted = False
     world_fight_record: RouteRecord = None
     # If the follower kibo was out before boss catching put it away
     world_fight_follower_was_out = None
     # The stop the route walks to, and the elite a fight on the way near it may have beaten
     world_fight_walking = None
     world_fight_beaten_on_way = None
-
-    def world_fight_quests_left(self):
-        """
-        Elite defeats the quests of the activity page still ask for. Reading them claims what is claimable, as
-        DailyQuest does.
-
-        Returns:
-            int: The most any of the quests asks for, 1 if one was not found on the page
-
-        Pages:
-            in: Any
-            out: page_activity
-        """
-        left = 0
-        for tab, name in WORLD_FIGHT_QUESTS.items():
-            self.activity_tab_set(tab)
-            rows = self.activity_sweep(tab)
-            row = next((r for r in rows if r.quest is not None and r.quest.name == name), None)
-            if row is None:
-                logger.warning(f'Quest {name} not found on the {tab} tab, fight one elite')
-                left = max(left, 1)
-                continue
-            logger.info(f'Quest {tab}: {row}')
-            if row.state in ('claimable', 'claimed'):
-                continue
-            left = max(left, row.total - row.current)
-        logger.attr('WorldFightQuestsLeft', left)
-        return left
 
     def world_fight_team_ok(self):
         """
@@ -140,6 +111,14 @@ class WorldFight(BossCatchMixin, FieldWorldGuard, FieldCombat, World, ActivityUI
                 self.team_active_set(best[1])
         return True
 
+    def world_fight_targets(self, record):
+        """One snapshot per selected map in the user's order, excluding elites still on cooldown."""
+        bosses = elite_options()
+        for name in dict.fromkeys(self.config.WorldFight.Planes):
+            plane = MapPlane.find(name)
+            elites = [b.name for b in bosses if b.plane_id == plane.id]
+            yield plane, record.filter(select_targets(plane.id, bosses=elites))
+
     def world_fight_plans(self, record):
         """
         Returns:
@@ -150,17 +129,26 @@ class WorldFight(BossCatchMixin, FieldWorldGuard, FieldCombat, World, ActivityUI
             return len(leg.targets) / seconds
 
         plans = []
-        for plane in WORLD_FIGHT_PLANES:
-            teleports = self.world_teleports(plane)
-            elites = [b.name for b in elite_options() if b.plane_id == plane]
-            targets = record.filter(select_targets(plane, bosses=elites))
-            if not targets or not teleports:
+        for plane, targets in self.world_fight_targets(record):
+            if not targets:
                 continue
-            plan = plan_route(targets, teleports, plane=plane)
+            teleports = self.world_teleports(plane.id)
+            if not teleports:
+                logger.info(f'World fight {plane.cn}: no usable teleport, skip this map')
+                continue
+            # Prefer confirmed landings, but allow the normal teleport probe on a new map.
+            activated = [t for t in teleports if t in self.teleports_activated]
+            plan = plan_route(targets, activated or teleports, plane=plane.id, walk=self.nav_walk(plane.id),
+                              max_leg_length=LEG_LENGTH)
+            # A lazy detour may drop an unreachable target. Rank actual paths and never teleport for an empty leg.
+            plan.legs = [leg for leg in plan.legs if leg.resolve().targets]
             plan.legs.sort(key=value, reverse=True)
+            logger.info(f'World fight {plane.cn}: {len(plan.targets)}/{len(targets)} targets, '
+                        f'{len(plan.legs)} legs, {plan.length:.0f} m')
+            if plan.unreachable:
+                logger.info(f'World fight {plane.cn}: no route to {[elite_boss(t).cn for t in plan.unreachable]}')
             if plan.legs:
                 plans.append(plan)
-        logger.info(f'World fight plans: {[(p.plane, p.legs[:3]) for p in plans]}')
         return plans
 
     def route_walk(self, via, stop, threshold=None, height=None):
@@ -295,59 +283,97 @@ class WorldFight(BossCatchMixin, FieldWorldGuard, FieldCombat, World, ActivityUI
         self.world_fight_need = need
         self.world_fight_wins = 0
         self.world_fight_no_cards = False
+        self.world_fight_interrupted = False
         self.world_fight_follower_was_out = None
         self.world_fight_record = record
-        misses = 0
+        teleports = self.world_teleports_load()
         try:
             for plan in self.world_fight_plans(record):
-                for leg in plan.legs:
+                misses = 0
+                name = MapPlane.find(plan.plane).cn
+                for index, leg in enumerate(plan.legs, 1):
+                    destinations = ' → '.join(elite_boss(t).cn for t in leg.targets)
+                    logger.info(f'World fight {name} {index}/{len(plan.legs)}: '
+                                f'{leg.teleport.cn} → {destinations} ({leg.length:.0f} m)')
                     run = self.route_run(RoutePlan(plane=plan.plane, legs=[leg], unreachable=[]),
                                          self.world_fight_stop, record=record)
                     # A teleport in the fog of an unexplored area leaves the big map lost there, the next teleport
                     # would not find its way either: the big map opens on the player again (live 12-03)
                     self.ui_goto_main()
+                    if run.aborted == 'teleports':
+                        logger.info(f'World fight {name}: no activated teleport, skip remaining legs')
+                        break
                     # Legs skipped for their teleport (not activated, in the fog) are no misses
                     if run.done:
                         misses = 0
-                    elif run.failed:
+                    elif run.failed or run.unresolved:
                         misses += 1
-                    if misses >= self.FAILURES_IN_ROW:
-                        raise WorldFightOver('too many elites missed in a row')
+                    if run.aborted == 'failures' or misses >= self.FAILURES_IN_ROW:
+                        logger.warning(f'World fight {name}: repeated misses, skip remaining legs')
+                        self.world_fight_interrupted = True
+                        break
         except WorldFightOver as e:
+            self.world_fight_interrupted = self.world_fight_wins < need
             logger.info(f'World fight over: {e}')
+        finally:
+            self.world_teleports_save(teleports)
         if self.world_fight_follower_was_out:
             self.ui_goto_main()
             self.follower_set(True)
         record.save()
         return self.world_fight_wins
 
+    def world_fight_available(self, record=None):
+        """
+        Elites that are up now. One pass of the route; a beaten elite stays down until its respawn.
+        """
+        if record is None:
+            record = RouteRecord.for_config(self.config.config_name)
+        return sum(len(targets) for _, targets in self.world_fight_targets(record))
+
+    def world_fight_retry(self, wait=False):
+        # A future NextRun sends the scheduler through CloudWeb.on_idle(), closing the stream.
+        # Wait in this task only when needed, then yield to the queue for a fresh plan/config.
+        if wait:
+            logger.info(f'World fight: wait {RESPAWN_SECONDS}s online before replanning')
+            interruptable_sleep(RESPAWN_SECONDS)
+        logger.info('World fight: replan now')
+        self.config.task_delay(minute=0)
+
     @alasio_task('WorldFight')
     def run(self):
         self.config.WorldFightToday.update()
-        extra = max(self.config.WorldFight.Count - self.config.WorldFightToday.Value, 0)
-        quests = self.world_fight_quests_left()
-        need = max(quests, extra)
-        if need <= 0:
-            logger.info('No elite to beat today')
+        target = self.config.WorldFight.Count
+        today = self.config.WorldFightToday.Value
+        unlimited = target == 0
+        logger.attr('WorldFightProgress', f'{today}/{target if target else "unlimited"}')
+        if not unlimited and today >= target:
+            logger.info('Configured world fight count reached')
             self.config.task_delay(server_update=True)
             return
+
+        if not self.config.WorldFight.Planes:
+            logger.warning('野外头目未选择地图，请在「地图顺序」中选择至少一张地图')
+            self.config.task_delay(server_update=True)
+            return
+
+        available = self.world_fight_available()
+        if not available:
+            logger.info('No elite up, check again after they respawn')
+            self.world_fight_retry(wait=True)
+            return
+        need = available if unlimited else target - today
 
         self.ui_goto_main()
         beaten = self.world_fight_hunt(need)
         logger.attr('WorldFightBeaten', f'{beaten}/{need}')
-        done = beaten >= need
-        if beaten and quests:
-            # A field fight ends when nothing is left on screen, the quests tell if an elite was beaten
-            left = self.world_fight_quests_left()
-            if left:
-                logger.warning(f'The quests still ask for {left} elites after {beaten} fights')
-                done = False
+        logger.attr('WorldFightProgress',
+                    f'{self.config.WorldFightToday.Value}/{target if target else "unlimited"}')
         self.ui_goto_main()
-        if beaten:
-            self.config.task_call('DailyQuest', force_call=False)
-            self.config.task_call('BattlePass', force_call=False)
-        if done or self.world_fight_no_cards:
+        if self.world_fight_no_cards:
+            self.config.task_delay(server_update=True)
+        elif not unlimited and self.config.WorldFightToday.Value >= target:
             self.config.task_delay(server_update=True)
         else:
-            # Elites missed, not confirmed, or the team low: again in an hour
-            self.config.task_delay(minute=60, server_update=True)
+            # Do not spin on empty routes, retreats or repeated misses.
+            self.world_fight_retry(wait=not beaten or self.world_fight_interrupted)

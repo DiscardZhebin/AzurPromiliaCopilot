@@ -32,6 +32,7 @@ def notify_shiny(
     action='',
     screenshot='',
     now=None,
+    deduplicate=True,
 ):
     """
     Send a deduplicated OnePush alert immediately when any task spots a 异色 / 星彩 / 珍迹 kibo or boss.
@@ -45,6 +46,7 @@ def notify_shiny(
         action (str): Protective action taken by APC
         screenshot (str): Path to the UID-masked screenshot saved locally
         now (float | None): Optional timestamp override for deterministic tests
+        deduplicate (bool): False for Stroll, which matches individual icons before calling.
 
     Returns:
         bool: True if a notification was sent
@@ -60,7 +62,7 @@ def notify_shiny(
 
     ts = time.time() if now is None else float(now)
     key = (cfg_name, str(plane or ''), str(label or ''))
-    prev = _SHINY_NOTIFIED.get(key, [])
+    prev = _SHINY_NOTIFIED.get(key, []) if deduplicate else []
     fresh = [entry for entry in prev if ts - entry[0] < SHINY_NOTIFY_TTL]
     for _, px, pz in fresh:
         if position is None or px is None or pz is None:
@@ -90,11 +92,12 @@ def notify_shiny(
         logger.warning(f'Shiny notify error: {e}')
         return False
 
-    if sent:
+    if sent and deduplicate:
         px = float(position[0]) if position is not None else None
         pz = float(position[1]) if position is not None else None
         fresh.append((ts, px, pz))
         _SHINY_NOTIFIED[key] = fresh
+    if sent:
         logger.info(f'Shiny OnePush alert sent: {title}')
     return sent
 

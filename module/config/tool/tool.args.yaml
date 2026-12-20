@@ -37,3 +37,7 @@ Stroll:
     Scan: true
     Census: true
     RadarRefresh: false
+    RareScan: false
+    ResetProgress:
+      dt: enable
+      value: false

@@ -1032,6 +1032,11 @@ class BigMap(UI):
             out: page_main, at the landing point
         """
         logger.info('Teleport confirm')
+        # A stroll teleports every leg. Each one clicks the node and then 传送, and those clicks stay in the
+        # record. Six successful hops in a row look like one button pair stuck bouncing, and the next confirm
+        # is refused before 传送 is even pressed. Drop the previous hops; clicks of this confirm still count.
+        self.device.click_record_remove('BIGMAP_TELEPORT_NODE')
+        self.device.click_record_remove('BIGMAP_TELEPORT')
         for _ in self.loop():
             if self.is_in_main():
                 break

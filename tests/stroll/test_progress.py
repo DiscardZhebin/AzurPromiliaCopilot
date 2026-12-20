@@ -1,4 +1,5 @@
 import math
+from datetime import datetime, timezone, timedelta
 
 from module.config.config_file import ConfigFile
 from tasks.map.keywords import Teleport
@@ -50,6 +51,20 @@ def test_sweep_lifecycle(tmp_path):
     assert again.plane(200000)['round'] == FIRST and not again.scans(200000)
 
 
+def test_unfinished_sweep_resets_at_server_day_boundary(tmp_path):
+    p = progress(tmp_path)
+    tz = timezone(timedelta(hours=8))
+    before_reset = datetime(2026, 12, 18, 3, 59, 59, tzinfo=tz).timestamp()
+    after_reset = datetime(2026, 12, 18, 4, 0, 0, tzinfo=tz).timestamp()
+
+    p.start(100., True, now=before_reset)
+    assert not p.needs_daily_reset(before_reset)
+    assert p.needs_daily_reset(after_reset)
+
+    p.finish(now=after_reset)
+    assert not p.needs_daily_reset(after_reset)
+
+
 def test_track(tmp_path):
     p = progress(tmp_path)
     p.add_fix(200000, (0., 0.))
@@ -93,3 +108,11 @@ def test_teleports(tmp_path):
     assert p.teleport_known(node, now=math.inf) is True
     p.save()
     assert progress(tmp_path).teleport_known(node) is True
+
+
+def test_first_nonempty_plan_after_teleport_recheck(tmp_path):
+    p = progress(tmp_path)
+    p.set_plan(200000, plan(0))
+    p.set_plan(200000, plan(3))
+    p.set_plan(200000, plan(1))
+    assert p.plane(200000)['planned']['legs'] == 3

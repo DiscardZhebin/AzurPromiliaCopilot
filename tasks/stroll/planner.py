@@ -17,6 +17,7 @@ it is (R).
 5. Order: from the nearest end of a leg (a leg can be walked either way, unless it takes a one-way link); before a
    leg the character rides on from the end of the leg before or teleports to the landing from which the leg's start
    is quickest, whichever is sooner (TELEPORT_SECONDS against riding at PLAN_SPEED).
+6. Relocate whole legs if the reconnected mesh route is faster and loses no planned coverage.
 
 Coverage is counted on the legs' own polylines, not on the ways between them (the walk plans those anew when it gets
 there; a run counts its own track and scans). Ground farther than R from every walkable cell is listed with why
@@ -27,7 +28,7 @@ there; a run counts its own track and scans). Ground farther than R from every w
 """
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List
 
 import cv2
@@ -40,7 +41,7 @@ from tasks.map.route.walk import BLOCKED, WalkGrid
 from tasks.stroll.ground import Gap, MISSED, STOP_CLASSES, STOP_CLASSES_FALLBACK, account_reach, map_ground
 
 # Format of the plans (and of their cache): bump when the planning changes
-PLANNER_VERSION = 3
+PLANNER_VERSION = 4
 # Lanes are planned this much closer than the radius allows: the walk passes 3 m off its points and is pushed aside
 # by rocks and fights, a scan reaches 100 m in 3D (a slope takes some of it)
 SPACING = 0.9
@@ -340,10 +341,13 @@ class StopIndex:
         for x, z in avoid:
             i, j = walk.cell_of(x, z)
             j0, i0 = max(0, j - r), max(0, i - r)
-            yy, xx = np.ogrid[j0:j + r + 1, i0:i + r + 1]
+            j1, i1 = min(good.shape[0], j + r + 1), min(good.shape[1], i + r + 1)
+            if j0 >= j1 or i0 >= i1:
+                continue
+            yy, xx = np.ogrid[j0:j1, i0:i1]
             disc = (xx - i) ** 2 + (yy - j) ** 2 <= r * r
-            good[j0:j + r + 1, i0:i + r + 1] &= ~disc
-            fallback[j0:j + r + 1, i0:i + r + 1] &= ~disc
+            good[j0:j1, i0:i1] &= ~disc
+            fallback[j0:j1, i0:i1] &= ~disc
         self.good = self._index(good)
         self.fallback = self._index(fallback)
 
@@ -902,6 +906,67 @@ def connect(legs, order, walk, landings, start=None):
     return out
 
 
+def improve_connections(legs, order, walk, landings, start=None):
+    """Move whole legs to cheaper gaps in the greedy tour. Never alter a sweep or reverse a link.
+
+    The last leg needs no return trip. The extra row/column is the start/finish sentinel.
+    Reconnect on the mesh before accepting: the cost matrix alone can underestimate a cliff.
+    """
+    n = len(legs)
+    if n < 3:
+        return legs
+    # Entries 2k and 2k+1 walk leg k forward and backward respectively.
+    ends = np.array([p for leg in legs for p in (leg.start, leg.end)])
+    tele, _ = order.teleport_seconds(ends)
+    sentinel = 2 * n
+    cost = np.zeros((sentinel + 1, sentinel + 1))
+    cost[:-1, :-1] = np.minimum(order.walk_seconds(ends[np.arange(sentinel) ^ 1], ends), tele)
+    cost[-1, :-1] = tele if start is None else np.minimum(order.walk_seconds([start], ends)[0], tele)
+    tour = list(range(0, sentinel, 2))
+    for _ in range(5):
+        changed = False
+        for entry in tour.copy():
+            old = tour.index(entry)
+            tour.pop(old)
+            prev, following = [sentinel] + tour, tour + [sentinel]
+            removed = cost[prev, following]
+            delta = cost[prev, entry] + cost[entry, following] - removed
+            best, best_pos = entry, old
+            score = delta[old] - 0.5
+            leg = legs[entry // 2]
+            options = [entry] if leg.start == leg.end or has_links(leg) else [entry, entry ^ 1]
+            for k in options:
+                extra = cost[prev, k] + cost[k, following] - removed
+                pos = int(extra.argmin())
+                if extra[pos] < score:
+                    best, best_pos, score = k, pos, extra[pos]
+            tour.insert(best_pos, best)
+            changed |= best != entry or best_pos != old
+        if not changed:
+            break
+    # Only reconnect changed approaches; keep the baseline intact as a fallback.
+    trial = []
+    here = start
+    for entry in tour:
+        k = entry // 2
+        leg = legs[k]
+        original = legs[k - 1].end if k else start
+        if entry % 2 or here != original:
+            candidate = reversed_leg(leg) if entry % 2 else replace(
+                leg, stops=[replace(leg.stops[0], via=[]), *leg.stops[1:]], teleport=0, origin=None)
+            choose_teleports([candidate], order, landings, start=here)
+            if not connect([candidate], order, walk, landings, start=here):
+                return legs
+            leg = candidate
+        trial.append(leg)
+        here = leg.end
+
+    def seconds(route):
+        return sum(leg.length() / PLAN_SPEED + (TELEPORT_SECONDS if leg.teleport else 0) for leg in route)
+
+    return trial if seconds(trial) < seconds(legs) else legs
+
+
 def plan_stroll(plane, teleports, radius=100., scan=True, swept=None, avoid=(), start=None):
     """
     Args:
@@ -946,6 +1011,10 @@ def plan_stroll(plane, teleports, radius=100., scan=True, swept=None, avoid=(), 
         legs = sequence(legs, order, start=start)
         legs = choose_teleports(legs, order, landings, start=start)
         legs = connect(legs, order, walk, landings, start=start)
+        trial = improve_connections(legs, order, walk, landings, start=start)
+        # Reversed raster lines can round differently. No planned cell may be sacrificed for speed.
+        if trial is not legs and not (route_cover(ground, legs, sweep) & ~route_cover(ground, trial, sweep)).any():
+            legs = trial
     plan.legs = legs
     covered = route_cover(ground, legs, sweep) | swept
     plan.swept = ground.area(covered & ground.ground)

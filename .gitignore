@@ -25,3 +25,19 @@ __pycache__/
 node_modules/
 .env
 .env.*
+
+# Local runtime used to launch this checkout. Not source.
+/toolkit/
+/AzurPromiliaCopilot.app/
+
+# Account, login session and this machine's instance data.
+# /config/* already ignores that directory; these names stay ignored
+# even if the broader rule is narrowed later.
+/config/deploy.yaml
+/config/*.db
+/config/*.json
+/config/cloud_profile/
+/config/**/Cookies
+/config/**/Login Data
+/config/**/Network Persistent State
+/config/**/Local Storage/

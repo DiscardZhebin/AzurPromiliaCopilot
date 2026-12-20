@@ -865,21 +865,39 @@
     "_info": {
       "zh-CN": {
         "name": "野外头目",
-        "help": "击败野外头目，完成日常、每周「击败或星结1只/3只头目或特异体奇波」和战令「挑战或星结3只特异体奇波」：先看活跃度任务还缺几只（危机讨伐的首领也算），从已激活的传送点按路程选最近的头目；队伍血量都低时不打，不使用复活道具"
+        "help": "从已激活的传送点按路程击败或星结野外头目，只按配置次数与当天累计成功次数决定是否完成，不检查日常、每周或战令任务；队伍血量都低时不打，不使用复活道具"
       },
       "en-US": {
         "name": "Field Elites",
-        "help": "Beat elites (头目) of the open world for the daily and weekly quests \"defeat or star-link 1 / 3 elites or special kibo\" and the battle pass one: the activity page tells how many are still needed (a 危机讨伐 boss counts too), the elites nearest to activated teleports go first; no fight when the whole team is low, no revive items"
+        "help": "Defeat or catch field elites nearest to activated teleports until the configured daily count is reached, without checking daily, weekly, or battle pass quests. No fight when the whole team is low; no revive items"
+      }
+    },
+    "Planes": {
+      "zh-CN": {
+        "name": "地图顺序",
+        "help": "每轮按顺序前往所选地图，所有地图共用每日目标次数，达标即停。想优先打弗利斯城邦的头目，可将它移到第一位或只保留它。",
+        "option_i18n": {
+          "MapPlane_100000": "新芽山谷",
+          "MapPlane_101000": "弗利斯城邦"
+        }
+      },
+      "en-US": {
+        "name": "Map Order",
+        "help": "Visit the selected maps in order each pass. All maps share one daily target. Move a map to the front to prioritize it, or select only that map.",
+        "option_i18n": {
+          "MapPlane_100000": "新芽山谷",
+          "MapPlane_101000": "弗利斯城邦"
+        }
       }
     },
     "Count": {
       "zh-CN": {
-        "name": "每天额外击败数量",
-        "help": "任务「击败或星结1只/3只头目或特异体奇波」还缺多少就打多少（危机讨伐的首领也算）；这里是每天再多打的头目数量，为了掉落。0 为只打任务需要的"
+        "name": "每日目标次数",
+        "help": "0 为不限次数；大于 0 时，当天累计成功击败或星结达到此次数后停止，04:00 重置。次数未达标就重新规划路线，暂无目标或本轮无进展时在线等待 60 秒再试；不检查日常、每周或战令任务"
       },
       "en-US": {
-        "name": "Extra Elites a Day",
-        "help": "The task beats as many elites as the quests \"defeat or star-link 1 / 3 elites or special kibo\" still need (a 危机讨伐 boss counts too); this is how many more a day, for their drops. 0 for only what the quests need"
+        "name": "Daily Target Count",
+        "help": "0 means unlimited. Otherwise stop when successful defeats/catches today reach this count; resets at 04:00. Replan immediately until the target is met. Wait 60 seconds online if no elites are available or no progress was made. Daily, weekly, and battle pass quests are not checked"
       }
     },
     "CatchBoss": {

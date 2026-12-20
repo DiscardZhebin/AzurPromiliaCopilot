@@ -204,10 +204,14 @@ AbyssLossesToday:
 
 WorldFight:
   args:
-    # Elites beaten a day beyond what the quests ask for, for their drops
+    Planes:
+      dt: filter-order
+      value: MapPlane_100000 > MapPlane_101000
+      option: [ MapPlane_100000, MapPlane_101000 ]
+    # Daily successful defeats/catches to reach, independent of daily/weekly quests. 0 means unlimited.
     Count:
       value: 0
-      range: 0~10
+      range: 0~999
     # Opt-in: weaken catchable elites/bosses down to catch_hp and catch with boss-tier Star-link cards
     CatchBoss: false
     CatchCard:

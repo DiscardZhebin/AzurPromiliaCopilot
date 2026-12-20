@@ -231,6 +231,10 @@ class GotoController:
     JUMP_RESET_PROGRESS = 2.5
     # A fix further than this from the motion bound is a discontinuity
     DISCONTINUITY_MARGIN = 3.
+    # A confirmed global minimap fix can be reported as global even when it is
+    # effectively the same place (for example, after a local-match miss). Do
+    # not stop the character for sub-pixel/relocalisation noise.
+    GLOBAL_FIX_SAME_POSITION_TOLERANCE = 0.25
     SPEED_MAX = 12.
     # Standing still: moves less than this between two fixes
     STILL_DISTANCE = 0.25
@@ -524,12 +528,15 @@ class GotoController:
         if position is None:
             return self._step_unknown(now)
 
-        # Discontinuity: a fix that the motion can not explain, or a global relocalisation
+        # Discontinuity: a fix that the motion cannot explain, or a meaningful
+        # global relocalisation. A global fix at essentially the same position
+        # is only a tracker recovery and must not release the joystick.
         speed_max = self._speed_max()
         if self.last_position is not None:
             dt = max(now - self.last_time, 0.)
             jump = distance(self.last_position, position)
-            if not local or jump > speed_max * dt + self.DISCONTINUITY_MARGIN:
+            global_relocalisation = (not local and jump > self.GLOBAL_FIX_SAME_POSITION_TOLERANCE)
+            if global_relocalisation or jump > speed_max * dt + self.DISCONTINUITY_MARGIN:
                 logger.warning(f'Position jumped {jump:.1f}m in {dt:.2f}s, release')
                 self.last_position, self.last_time = position, now
                 self.fix_history.clear()

@@ -1,6 +1,11 @@
 {
   "card-PresetApply-PresetApply": {
-    "_info": {"group": "PresetApply", "arg": "_info", "card": "card-PresetApply-PresetApply", "tool": "PresetApply"},
+    "_info": {
+      "group": "PresetApply",
+      "arg": "_info",
+      "card": "card-PresetApply-PresetApply",
+      "tool": "PresetApply"
+    },
     "PresetApply": {
       "Profile": {
         "task": "PresetApply",
@@ -8,7 +13,11 @@
         "arg": "Profile",
         "dt": "select",
         "value": "casual",
-        "option": ["casual", "full_auto", "shiny_hunter"]
+        "option": [
+          "casual",
+          "full_auto",
+          "shiny_hunter"
+        ]
       },
       "DryRun": {
         "task": "PresetApply",
@@ -20,10 +29,20 @@
     }
   },
   "card-DeviceCheck-DeviceCheck": {
-    "_info": {"group": "DeviceCheck", "arg": "_info", "card": "card-DeviceCheck-DeviceCheck", "tool": "DeviceCheck"}
+    "_info": {
+      "group": "DeviceCheck",
+      "arg": "_info",
+      "card": "card-DeviceCheck-DeviceCheck",
+      "tool": "DeviceCheck"
+    }
   },
   "card-GameSettings-GameSettings": {
-    "_info": {"group": "GameSettings", "arg": "_info", "card": "card-GameSettings-GameSettings", "tool": "GameSettings"},
+    "_info": {
+      "group": "GameSettings",
+      "arg": "_info",
+      "card": "card-GameSettings-GameSettings",
+      "tool": "GameSettings"
+    },
     "GameSettings": {
       "AutoCalibrate": {
         "task": "GameSettings",
@@ -56,10 +75,20 @@
     }
   },
   "card-CloudLogin-CloudLogin": {
-    "_info": {"group": "CloudLogin", "arg": "_info", "card": "card-CloudLogin-CloudLogin", "tool": "CloudLogin"}
+    "_info": {
+      "group": "CloudLogin",
+      "arg": "_info",
+      "card": "card-CloudLogin-CloudLogin",
+      "tool": "CloudLogin"
+    }
   },
   "card-Stroll-Stroll": {
-    "_info": {"group": "Stroll", "arg": "_info", "card": "card-Stroll-Stroll", "tool": "Stroll"},
+    "_info": {
+      "group": "Stroll",
+      "arg": "_info",
+      "card": "card-Stroll-Stroll",
+      "tool": "Stroll"
+    },
     "Stroll": {
       "Maps": {
         "task": "Stroll",
@@ -67,7 +96,12 @@
         "arg": "Maps",
         "dt": "select",
         "value": "all",
-        "option": ["all", "MapPlane_100000", "MapPlane_101000", "MapPlane_200000"]
+        "option": [
+          "all",
+          "MapPlane_100000",
+          "MapPlane_101000",
+          "MapPlane_200000"
+        ]
       },
       "Radius": {
         "task": "Stroll",
@@ -98,6 +132,24 @@
         "arg": "RadarRefresh",
         "dt": "checkbox",
         "value": false
+      },
+      "RareScan": {
+        "task": "Stroll",
+        "group": "Stroll",
+        "arg": "RareScan",
+        "dt": "checkbox",
+        "value": false
+      },
+      "ResetProgress": {
+        "task": "Stroll",
+        "group": "Stroll",
+        "arg": "ResetProgress",
+        "dt": "enable",
+        "value": false,
+        "option": [
+          "true",
+          "false"
+        ]
       }
     },
     "Scheduler": {
@@ -107,7 +159,10 @@
         "arg": "Enable",
         "dt": "enable",
         "value": false,
-        "option": ["true", "false"]
+        "option": [
+          "true",
+          "false"
+        ]
       },
       "NextRun": {
         "task": "Stroll",

@@ -59,6 +59,7 @@ class FakeStroll(Stroll):
         self.__dict__['stroll_census'] = Census(ConfigFile('test', 'census', folder=str(folder)))
         self.__dict__['minimap'] = FakeMinimap()
         self.__dict__['joystick'] = FakeJoystick(self)
+        self.stroll_export_coverage = lambda *args, **kwargs: {}  # Never overwrite the live heatmap
         self.config.task_switched = lambda: False
         self.activated = set(activated)
         # Teleports the big map shows activated but that do not teleport (the record was wrong)
@@ -79,6 +80,7 @@ class FakeStroll(Stroll):
         self.markers = []
         self.scanned = []
         self.captures = []
+        self.capture_marks = []
         return self
 
     def bigmap_scan(self, plane, kinds=None):
@@ -88,8 +90,9 @@ class FakeStroll(Stroll):
     def bigmap_goto(self, position, area=None, drags=8, prior=None):
         return 640., 360.
 
-    def stroll_capture(self, name):
+    def stroll_capture(self, name, mark=None):
         self.captures.append(name)
+        self.capture_marks.append(mark)
 
     # The world
     def teleport_activated(self, teleport):
@@ -177,7 +180,7 @@ class FakeStroll(Stroll):
 def fake(tmp_path, monkeypatch):
     # The glow of the button after a tap, and no images written by the task
     monkeypatch.setattr(stroll_module, 'is_scan_fired', lambda image: _glow())
-    monkeypatch.setattr(stroll_module, 'image_save', lambda file, image: None)
+    monkeypatch.setattr(stroll_module, 'image_save', lambda file, image, **kwargs: None)
     monkeypatch.setattr(stroll_module, 'save_image', lambda image, file: None)
     made = []
 
@@ -313,24 +316,27 @@ def kibo(kind, position):
 
 
 def test_special_kibo(fake):
-    # A special kibo and a rare one near the village landing, a wild egg, an elite: the two kibo recorded when the map
-    # starts, captured once, counted on the dashboard
+    # 珍迹 comes from the big map when the switch is on. A 稀有 marker (type 99) on the big map is ignored:
+    # that icon is read from the minimap, not this scan. A wild egg and an elite are ignored too.
     landing = Teleport.instances[2000001].landing
     special = (landing[0] + 20., landing[1])
+    rare = (landing[0], landing[1] + 200.)
     main = fake()
-    main.markers = [kibo(99, special), kibo(97, (landing[0], landing[1] + 200.)), kibo(91, (landing[0] - 50., 0.)),
+    main.config.Stroll.RareScan = True
+    main.markers = [kibo(99, special), kibo(97, rare), kibo(91, (landing[0] - 50., 0.)),
                     kibo(11, (landing[0] - 80., 0.))]
     main.run()
     census = main.stroll_census
     assert main.scanned == [VILLAGE.id]
-    rows = census.rows(VILLAGE.id, 'special_kibo')
-    assert len(rows) == 1 and rows[0][1:3] == pytest.approx(special, abs=0.1)
-    assert len(census.rows(VILLAGE.id, 'rare_kibo')) == 1
-    assert len(census.rows(VILLAGE.id)) == 2
-    # Captured on the big map when found, on the HUD when the sweep passed it
-    captures = [c.split('_', 3)[-1] for c in main.captures]
-    assert captures[:2] == ['special_kibo', 'rare_kibo'] and captures.count('special_kibo_met') == 1
-    assert main.config.StrollSpecialKibo.Value == 2
+    assert census.rows(VILLAGE.id, 'special_kibo') == []
+    rows = census.rows(VILLAGE.id, 'rare_kibo')
+    assert len(rows) == 1 and rows[0][1:3] == pytest.approx(rare, abs=0.1)
+    assert len(census.rows(VILLAGE.id)) == 1
+    assert [c for c in main.captures if c.endswith('rare_kibo')] == [main.captures[0]]
+    assert not any(c.endswith('special_kibo') for c in main.captures)
+    assert main.config.StrollSpecialKibo.Value == 1
+    # The minimap sighting is what protects a 稀有奇波. Record one and check the fight rule below.
+    census.add(VILLAGE.id, 'special_kibo', special)
 
     # Next to it a fight is not fought: native auto battle does not stop the walk, the walk flees
     fought = []
@@ -353,9 +359,25 @@ def test_special_kibo(fake):
     assert main.is_world_combat() is True
 
 
-def test_special_kibo_rescan(fake):
-    # The big map is looked at again during a long map, a kibo placed meanwhile is recorded
+def test_shiny_map_pin(fake):
+    # A new 稀有奇波 opens the big map, centres the coordinate and saves that view with a mark, then returns.
     main = fake()
+    main.stroll_plane_id = VILLAGE.id
+    opened = []
+    main.bigmap_open = lambda: opened.append('open')
+    main.ui_goto_main = lambda: opened.append('main')
+    shots = main.stroll_shiny_pin([(12.4, -3.6)])
+    assert opened == ['open', 'main']
+    assert list(shots) == [(12.4, -3.6)]
+    assert main.captures == [f'{VILLAGE.id}_12_-4_special_kibo_map']
+    assert main.capture_marks == [(640., 360.)]
+
+
+def test_special_kibo_rescan(fake):
+    # With 扫描珍迹 on, the big map is looked at again during a long map. A 珍迹 placed meanwhile is recorded.
+    # A big-map 稀有 marker is not.
+    main = fake()
+    main.config.Stroll.RareScan = True
     main.KIBO_RESCAN = 0
     landing = Teleport.instances[2000001].landing
     main.markers = []
@@ -365,13 +387,54 @@ def test_special_kibo_rescan(fake):
     def stroll_leg(plane, leg):
         legs.append(leg)
         if len(legs) == 2:
-            main.markers = [kibo(92, (landing[0] + 10., landing[1]))]
+            main.markers = [kibo(97, (landing[0] + 10., landing[1])), kibo(92, (landing[0] + 30., landing[1]))]
         return walk(plane, leg)
 
     main.stroll_leg = stroll_leg
     main.run()
     assert len(main.scanned) == len(legs) + 1
     # Seen at every look after it was placed, recorded and captured once
-    assert len(main.stroll_census.rows(VILLAGE.id, 'special_kibo')) == 1
+    assert len(main.stroll_census.rows(VILLAGE.id, 'rare_kibo')) == 1
+    assert main.stroll_census.rows(VILLAGE.id, 'special_kibo') == []
     assert [c for c in main.captures if not c.endswith('_met')] == [main.captures[0]]
     assert main.config.StrollSpecialKibo.Value == 1
+
+
+def test_failed_drop_uses_short_flight_without_losing_stops(fake):
+    from tasks.map.route.navmesh import LinkPoint
+    from tasks.stroll.planner import StrollLeg, StrollStop
+
+    main = fake()
+    main.nav_fly_allowed = lambda: True
+    main.minimap.position = (0., 0.)
+    drop = LinkPoint(5., 0., 'drop', -5.)
+    pad = LinkPoint(50., 0., 'pad', 5.)
+    via = [drop, (8., 0.), (12., 0.), (28., 0.), pad, (55., 0.)]
+    stop = (60., 0.)
+    failed = [(7., 0.)]
+    main._should_fly_shortcut = lambda a, b, path: False
+    assert main._stroll_via((0., 0.), via, stop, failed) == via  # Gate or roof.
+    main._should_fly_shortcut = lambda a, b, path: True
+    assert main._stroll_via((0., 0.), via, stop, []) == via
+    main.stroll_join = lambda *_: via
+    main.stroll_progress.add_failed(VILLAGE.id, failed[0])
+    legs = []
+    main.stroll_walk = lambda plane, points, target: legs.append((points, target)) or 'arrive'
+    leg = StrollLeg([StrollStop(stop, via), StrollStop((75., 0.))])
+    assert main.stroll_leg(VILLAGE, leg) == stroll_module.LEG_DONE
+    assert legs == [([(28., 0.), pad, (55., 0.), stop], (75., 0.))]
+    assert legs[0][0][1] is pad
+    assert leg.stops[0].via[0] is drop  # The saved plan is not mutated.
+
+
+def test_repeat_stuck_rejoins_next_leg_and_final_failure_is_not_done(fake):
+    from tasks.stroll.planner import StrollLeg, StrollStop
+
+    main = fake()
+    main.stroll_join = lambda *_: []
+    main.stroll_walk = lambda *_: 'stuck'
+    main.minimap.position = (0., 0.)
+    stops = [StrollStop((x, 0.)) for x in (5., 40., 80.)]
+    assert main.stroll_leg(VILLAGE, StrollLeg(stops)) == 'stuck'
+    assert len(main.stroll_progress.failed(VILLAGE.id)) == 2
+    assert main.stroll_leg(VILLAGE, StrollLeg(stops[-1:])) == 'stuck'

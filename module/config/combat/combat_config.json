@@ -469,6 +469,15 @@
   "card-WorldFight-WorldFight": {
     "_info": {"group": "WorldFight", "arg": "_info", "card": "card-WorldFight-WorldFight"},
     "WorldFight": {
+      "Planes": {
+        "task": "WorldFight",
+        "group": "WorldFight",
+        "arg": "Planes",
+        "dt": "filter-order",
+        "value": ["MapPlane_100000", "MapPlane_101000"],
+        "option": ["MapPlane_100000", "MapPlane_101000"],
+        "layout": "vert"
+      },
       "Count": {
         "task": "WorldFight",
         "group": "WorldFight",
@@ -476,7 +485,7 @@
         "dt": "input-int",
         "value": 0,
         "ge": 0,
-        "le": 10
+        "le": 999
       },
       "CatchBoss": {
         "task": "WorldFight",

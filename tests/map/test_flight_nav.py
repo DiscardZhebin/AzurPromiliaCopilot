@@ -1301,3 +1301,112 @@ def test_multilayer_bridge_detour_guard_and_unmeshed_perch_miss_reject():
     nav.minimap.plane = 100000
     nav.nav_walk = lambda plane=None: walk100
     assert nav._nav_target_has_roof(100000, (103.8, 285.1), height=198.5) is True
+
+
+def _cruise_nav(monkeypatch, frames):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import tasks.map.control.control as ctrl_mod
+
+    nav = _DummyNav()
+    nav.nav_fly_low_cruise = nav.nav_keep_mounted = True
+    nav.nav_fly_has_stamina = False
+    nav.minimap.position = (0., 0.)
+    nav.nav_flight_profile = lambda *_a, **_kw: (0., 0., 0.)
+    nav.nav_flight_ahead = lambda *_: (0., 0.)
+    nav.joystick = MagicMock()
+    nav.nav_interrupted = lambda: None
+    nav._walk_combat = lambda *_: False
+    nav.nav_track_add = nav.nav_fly_track_add = lambda p: nav.events.append(p)
+    nav.nav_height_track = lambda *_: None
+    nav._nav_mount_dash_due = lambda *_: False
+    nav._nav_dash_due = lambda *_: False
+    clock = [100.]
+    monkeypatch.setattr(ctrl_mod.time, 'time', lambda: clock[0])
+    steps = iter(frames)
+
+    def shot():
+        clock[0], nav._flying, y = next(steps)
+        nav.fix = (0., y)
+        return clock[0]
+
+    def update(*args, **kwargs):
+        nav.minimap.position = nav.fix
+        return SimpleNamespace(position=nav.fix, local=True, camera=0.)
+
+    def takeoff(**kwargs):
+        nav.nav_riding = nav.nav_flying = nav._flying = True
+        nav.takeoffs.append(kwargs['climb_s'])
+        return True
+
+    nav.map_screenshot = shot
+    nav.minimap.update = update
+    nav.fly_takeoff = takeoff
+    nav.takeoffs = []
+    return nav
+
+
+def test_cruise_swap_hides_hud_but_does_not_stop_tracking(monkeypatch):
+    nav = _cruise_nav(monkeypatch, [(100.8, False, 3.), (100.9, False, 6.), (101.6, True, 12.)])
+    nav.nav_mount_hud_grace_until = 101.5
+    assert nav._goto_fly(Waypoint((0., 13.))) == ['arrive']
+    assert len(nav.takeoffs) == 1 and nav.nav_flying
+    assert nav.events == [(0., 3.), (0., 6.), (0., 12.)]
+
+
+@pytest.mark.parametrize('second_loss', [True, False])
+def test_cruise_relaunches_once_after_confirmed_touchdown(monkeypatch, second_loss):
+    last = [(102., False, 6.), (102.2, False, 7.)] if second_loss else [(102., True, 24.)]
+    nav = _cruise_nav(monkeypatch, [(101.6, False, 3.), (101.8, False, 5.), *last])
+    nav.nav_mount_hud_grace_until = 101.5
+    result = nav._goto_fly(Waypoint((0., 25.)))
+    assert len(nav.takeoffs) == 2
+    if second_loss:
+        assert result == ['stuck'] and not nav.nav_fly_allowed()
+        nav.minimap.position = (0., 25.)
+        assert nav.nav_fly_allowed()
+    else:
+        assert result == ['arrive'] and nav.nav_flying
+
+
+def test_cruise_restarts_from_ground_mount_loss(monkeypatch):
+    nav = _cruise_nav(monkeypatch, [(100.1, False, 1.), (100.3, False, 2.), (100.6, True, 24.)])
+    nav.nav_riding = True
+    assert nav._goto(Waypoint((0., 25.))) == ['arrive']
+    assert len(nav.takeoffs) == 1 and nav.nav_flying
+
+
+def test_cruise_keeps_flying_between_routes_but_not_on_a_jump(monkeypatch):
+    from tasks.map.route.navmesh import LinkPoint
+
+    nav = _cruise_nav(monkeypatch, [(100.4, True, 19.)])
+    nav.nav_learn = lambda: None
+    nav.fly_land = lambda **kw: pytest.fail('unexpected descent')
+    assert nav.goto(Waypoint((0., 20.))) == ['arrive']
+    assert nav.nav_flying and len(nav.takeoffs) == 1
+    here = nav.minimap.position
+    assert not nav._can_resume_cruise(here, Waypoint(LinkPoint(0., 50., 'jump', 2.)))
+    assert not nav._can_resume_cruise(here, Waypoint((0., 24.)))
+    nav.nav_fly_low_cruise = False
+    assert not nav._can_resume_cruise(here, Waypoint((0., 50.)))
+
+
+def test_touchdown_does_not_relaunch_through_a_gate_or_roof(monkeypatch):
+    nav = _cruise_nav(monkeypatch, [(100.1, False, 1.), (100.3, False, 2.)])
+    nav.minimap.plane = 101000
+    nav.nav_walk = lambda: None
+    nav.nav_flight_clear_of_gates = lambda *_: False
+    wp = Waypoint((0., 35.))
+    assert nav._goto_fly(wp) == ['stuck']
+    assert len(nav.takeoffs) == 1
+    nav.nav_flight_clear_of_gates = lambda *_: True
+    nav._nav_target_has_roof = lambda *a, **kw: True
+    assert not nav._can_resume_cruise(nav.minimap.position, wp)
+
+
+def test_ordinary_navigation_still_stops_on_touchdown(monkeypatch):
+    nav = _cruise_nav(monkeypatch, [(100.1, False, 1.), (100.3, False, 2.)])
+    nav.nav_keep_mounted = nav.nav_fly_low_cruise = False
+    nav.nav_mount_hud_grace_until = 101.5
+    assert nav._goto_fly(Waypoint((0., 35.))) == ['stuck']
+    assert len(nav.takeoffs) == 1

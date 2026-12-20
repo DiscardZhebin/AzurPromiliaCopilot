@@ -518,8 +518,10 @@ class World(MapControl, BigmapScan):
             return None
         position = (float(position[0]), float(position[1]))
         gate = self.nav_gate_at(MapPlane.find(plane).id, position)
-        if gate is not None:
-            # No plan in there: blocked on the grid, a search over the whole map to find nothing
+        if gate is not None and not (
+                hasattr(self, '_stroll_ignores_region_wall') and self._stroll_ignores_region_wall(gate)):
+            # No plan in there: blocked on the grid, a search over the whole map to find nothing.
+            # Stroll still enters a region-only outline (迹影崖谷): the border landings sit inside it.
             logger.warning(f'Start to ({position[0]:.1f}, {position[1]:.1f}): behind world gate {gate.id} '
                            f'({gate.kind}, opens at {gate.opens_at or "nothing in the data"}), unresolved')
             return StartChoice('unresolved')

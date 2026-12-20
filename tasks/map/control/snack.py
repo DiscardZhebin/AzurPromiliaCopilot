@@ -128,11 +128,23 @@ class MountSnackMixin:
             self._nav_mount_hungry = True
         return satiety
 
+    def _stroll_no_feed(self) -> bool:
+        """Stroll must not open the snack bag. 一键添加 stocks cooked dishes, which are the expensive food."""
+        if getattr(self, 'nav_fly_low_cruise', False) or getattr(self, 'nav_keep_mounted', False):
+            return True
+        cfg = getattr(self, 'config', None)
+        return getattr(cfg, 'task', None) == 'Stroll'
+
     def _nav_should_feed_mount(self, allow_flagged: bool = False) -> bool:
         """
         True when automatic snack bag replenishment is enabled, off cooldown, and current
         (or recently observed) mount satiety is below `SatietyThreshold`.
         """
+        if self._stroll_no_feed():
+            if not getattr(self, '_stroll_feed_logged', False):
+                logger.info('Stroll: mount snack auto-fill is off')
+                self._stroll_feed_logged = True
+            return False
         dev = getattr(self, 'device', None)
         if dev is None or getattr(dev, 'image', None) is None or not hasattr(dev, 'long_click'):
             return False

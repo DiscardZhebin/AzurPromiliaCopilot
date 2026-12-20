@@ -8,10 +8,11 @@ Per map, rows [kind, x, z, first seen, last seen, times seen, object id]. Kinds:
   CENSUS_SNAP metres of a one-time chest of the map data is that chest (its object id, still closed); the others
   are merged within CENSUS_MERGE metres, object id 0: random chests, placed by the server and in no table, where
   the Chest task can look for them (the weekly 开启10个野外随机宝箱).
-- 'special_kibo' / 'rare_kibo': the big-map markers 特殊奇波 (world_filter_mark type 92 / 99, 星彩闪烁点:
-  "传闻中的星彩奇波似乎正在这附近活动") and 珍迹奇波 (97, "出现了非常稀有的奇波"), placed by the server. The owner's
-  rule: they are never attacked (special_kibo_near() is the check). Wild eggs (91) are not recorded: their white icon
-  matches plain ground on the big map (offline 12-04, 0.75 on grass).
+- 'special_kibo': 稀有奇波, the purple icon on the world-HUD minimap (not drawn on the big map).
+- 'rare_kibo': 珍迹奇波, the big-map marker world_filter_mark type 97 ("出现了非常稀有的奇波"), and only when
+  the 扫描珍迹 switch is on. Types 92 / 99 are not recorded from the big map.
+  The owner's rule: neither is attacked (special_kibo_near() is the check). Wild eggs (91) are not recorded: their
+  white icon matches plain ground on the big map (offline 12-04, 0.75 on grass).
 
     census = Census(ConfigFile(self.config, 'census'))
     census.add(100000, 'chest', (x, z))
@@ -27,8 +28,8 @@ from tasks.map.route.record import DAILY_RESET_HOUR, SERVER_TZ
 # Metres within which a sighting is a chest of the data, or else the row already there
 CENSUS_SNAP = 10.
 CENSUS_MERGE = 20.
-# Kinds of the census by big-map marker type (MapMarkerType id)
-KIBO_KINDS = {92: 'special_kibo', 99: 'special_kibo', 97: 'rare_kibo'}
+# Big-map marker types recorded by the optional 珍迹 scan. 稀有奇波 is not among them.
+KIBO_KINDS = {97: 'rare_kibo'}
 # Kinds that are never attacked
 PROTECTED_KINDS = ('special_kibo', 'rare_kibo')
 # Metres around a protected kibo where nothing is fought
@@ -79,12 +80,16 @@ class Census:
         """
         now = int(time.time() if now is None else now)
         rows = self.planes.setdefault(int(plane), [])
+        # A rim projection moves with the player. Keep a trail of protection points rather than
+        # dragging a 20 m average away from earlier sightings. Reports use independent HUD tracks.
+        projection = kind == 'special_kibo' and not ref
+        merge = 4. if projection else CENSUS_MERGE
         for row in rows:
             if row[0] != kind or row[6] != ref:
                 continue
-            if ref or math.hypot(row[1] - position[0], row[2] - position[1]) <= CENSUS_MERGE:
+            if ref or math.hypot(row[1] - position[0], row[2] - position[1]) <= merge:
                 count = row[5]
-                if not ref:
+                if not ref and not projection:
                     # The mean of the sightings, the estimate is off by a few metres each time
                     row[1] = round((row[1] * count + position[0]) / (count + 1), 1)
                     row[2] = round((row[2] * count + position[1]) / (count + 1), 1)

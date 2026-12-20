@@ -247,3 +247,16 @@ def test_playable():
     for x, z in (node.position, node.landing):
         i, j = ground.walk.cell_of(x, z)
         assert ground.fine_playable()[j, i]
+
+
+def test_valley_connections_preserve_greedy_coverage(plans, monkeypatch):
+    """Same twelve landings, 100 m passive sweep as the 12-13 run, against the old greedy tour."""
+    import tasks.stroll.planner as planner
+
+    improved = plans(100000, scan=False)
+    monkeypatch.setattr(planner, 'improve_connections', lambda legs, *a, **kw: legs)
+    greedy = plan_stroll(100000, ALL, scan=False)
+    ground = map_ground(100000)
+    assert len(improved.legs) == len(greedy.legs)
+    assert improved.seconds <= greedy.seconds
+    assert not (route_cover(ground, greedy.legs, 100.) & ~route_cover(ground, improved.legs, 100.)).any()

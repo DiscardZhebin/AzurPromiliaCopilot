@@ -48,6 +48,101 @@ from tasks.story.progress import story_condition
 
 FIGHT_LOCKON = ClickButton((819, 519, 843, 543), name='FIGHT_LOCKON')
 
+# Stroll cruise, taken from ok-kibo's height band and kept low enough that a 100 m sphere still
+# reaches the ground. Footprint radius is sqrt(100^2 - h^2): 25 m -> 97 m, the 40 m cap -> 92 m.
+# Planned lanes still overlap down to about 89 m (h ~= 46 m). Above that a flat 100 m disc would
+# mark ground the sphere missed. Other tasks do not use these.
+FLY_LOW_CLEARANCE = 25.
+FLY_LOW_LOOKAHEAD = 18.
+FLY_LOW_CLIMB_GAP = 8.
+FLY_LOW_DESCEND_GAP = 5.
+FLY_LOW_RISE_CAP = 10.
+FLY_LOW_WALL_CAP = 6.
+FLY_LOW_MAX_AGL = 40.
+FLY_LOW_HOVER_RATE = 7.
+# ok-kibo: holding forward climbs about 1.5x a hover climb. Booking the slow rate keeps FLY_UP
+# held after the mount is already above the band, which is how a cruise walks up to 100 m+.
+FLY_LOW_FORWARD_GAIN = 1.5
+# ok-kibo: descend does not start for ~0.9 s. Booking those seconds made the estimate fall while
+# the mount was still high, so the next correction climbed again.
+FLY_LOW_DESCENT_LAG = 0.9
+FLY_SCAN_RADIUS = 100.
+
+
+def fly_low_desired(local, ahead, end_y=None, distance_to_target=math.inf, lookahead=FLY_LOW_LOOKAHEAD,
+                    clearance=FLY_LOW_CLEARANCE, max_agl=FLY_LOW_MAX_AGL):
+    """
+    Absolute world height for a low cruise.
+
+    A rise inside the short lookahead is followed. A waypoint that is still farther than that
+    lookahead does not lift the whole leg up to its plateau. The result is never more than
+    `max_agl` above the ground under the character, so the scan sphere still covers the lanes.
+    """
+    if local is None and ahead is None:
+        return None
+    ground = ahead if ahead is not None else local
+    if end_y is not None and distance_to_target <= lookahead:
+        ground = max(float(ground), float(end_y))
+    desired = float(ground) + float(clearance)
+    if local is not None:
+        desired = min(desired, float(local) + float(max_agl))
+    return desired
+
+
+def fly_low_vertical(est, desired, climb_gap=FLY_LOW_CLIMB_GAP, descend_gap=FLY_LOW_DESCEND_GAP):
+    """
+    `'up'`, `'down'`, or `'level'`.
+
+    Climb only once well under the band and descend as soon as the estimate is a little over it.
+    The previous 4 m / 8 m gaps did the opposite and stayed high.
+    """
+    if est is None or desired is None:
+        return 'level'
+    if est < desired - climb_gap:
+        return 'up'
+    if est > desired + descend_gap:
+        return 'down'
+    return 'level'
+
+
+def fly_low_book(est, ground, dt, climbing, descending, descend_held, hover_rate=FLY_LOW_HOVER_RATE,
+                 gain=FLY_LOW_FORWARD_GAIN, descent_rate=6.5, lag=FLY_LOW_DESCENT_LAG, dt_cap=0.45):
+    """
+    Next `(est_y, descend_held)`.
+
+    Forward climb is booked at `gain` times the hover rate, so the hold is released once the mount
+    should already be in the band. Descent during its lag is not booked.
+    """
+    dt = max(0., min(float(dt), float(dt_cap)))
+    est = float(est)
+    descend_held = float(descend_held)
+    if climbing:
+        est += dt * hover_rate * gain
+        descend_held = 0.
+    elif descending:
+        descend_held += dt
+        book = max(0., min(dt, descend_held - lag))
+        est -= book * descent_rate
+    else:
+        descend_held = 0.
+    if ground is not None:
+        est = max(float(ground), est)
+    return est, descend_held
+
+
+def ground_footprint(height, radius=FLY_SCAN_RADIUS):
+    """
+    Metres of ground a sphere of `radius` still reaches from `height` above that ground.
+
+    Unknown or non-positive height keeps the full radius (the old flat disc). At or above the
+    radius the sphere does not touch the ground.
+    """
+    if height is None or height <= 0:
+        return float(radius)
+    if height >= radius:
+        return 0.
+    return math.sqrt(radius * radius - height * height)
+
 
 class MountMotion(MotionModel):
     """
@@ -200,6 +295,12 @@ class MapControl(MountSnackMixin, NavState):
     # Maximum direct aerial hop distance (m): 400m default, 650m for stamina-free true flying mounts
     FLY_MAX_DIST = 400.
     FLY_MAX_DIST_TRUE = 650.
+    # Stroll keeps the scan sphere useful: cruise this far above the ground, and only the next
+    # lookahead metres of terrain can pull the flight up. Other tasks leave nav_fly_low_cruise off.
+    # The numbers live next to fly_low_desired(); these names stay for the existing call sites.
+    FLY_LOW_CLEARANCE = FLY_LOW_CLEARANCE
+    FLY_LOW_LOOKAHEAD = FLY_LOW_LOOKAHEAD
+    FLY_LOW_MAX_AGL = FLY_LOW_MAX_AGL
     # Minimum remaining distance (m) to trigger mid-air mount dash when ready
     FLY_DASH_REMAIN = 12.
     # Minimum remaining distance (m) to trigger ground mount dash when ready on clear land
@@ -218,6 +319,13 @@ class MapControl(MountSnackMixin, NavState):
     map_camera = None
     # Riding is allowed: off for indoor features or when the caller wants to stay on foot
     map_mount = True
+    # Stroll sets this: do not get off at the end of a route. Pads, low ceilings and a stuck mount still dismount.
+    nav_keep_mounted = False
+    # Stroll sets this: fly near the ground and climb only for the terrain just ahead.
+    nav_fly_low_cruise = False
+    # Party swap animations can temporarily hide both flight and mount buttons on CloudWeb.
+    nav_mount_hud_grace_until = 0.
+    FLY_RESUME_MIN = 10.
     # Her height (y) and where it was known (nav_height_set), and how far from there it still counts: plans to a
     # target of known height keep to the mesh layers of both ends
     nav_height = None
@@ -260,6 +368,11 @@ class MapControl(MountSnackMixin, NavState):
         self.minimap.set_plane(plane, position=position, radius=radius)
         self.map_camera = None
         self.nav_fly_refused = None
+        if self.nav_fly_low_cruise and self.nav_keep_mounted:
+            # A teleport invalidates the previous leg's airborne state and altitude estimate.
+            self.nav_flying = self.nav_riding = False
+            self._fly_low_est_y = None
+            self.nav_mount_hud_grace_until = 0.
         self.nav_learned_load()
 
     def map_screenshot(self):
@@ -403,8 +516,11 @@ class MapControl(MountSnackMixin, NavState):
         walk = load_walk(plane) if plane else None
         if walk is None:
             return None
-        blocked = self.nav_blocked_cells(walk.plane)
+        low = self._stroll_ignores_region_wall()
+        blocked = set() if low else self.nav_blocked_cells(walk.plane)
         gates = self.nav_gates_closed(walk.plane)
+        if low:
+            gates = [gate for gate in gates if gate.footprint or gate.loop]
         if not blocked and not gates and self.NAV_ROADS:
             return walk
         classes = walk.classes.copy()
@@ -566,6 +682,21 @@ class MapControl(MountSnackMixin, NavState):
             return None
         return [tuple(p) for p in route.points]
 
+    def _stroll_ignores_region_wall(self, gate=None):
+        """
+        Stroll's low cruise does not treat a quest air wall that is only a region outline as a hard ban.
+
+        迹影崖谷's outline also covers the border teleports (唤雷遗迹, 帝那图姆). Blocking the whole
+        region makes every leg from those landings `no_route obstacles` before the character moves.
+        A wall with a real footprint or loop still stands. Learned stuck-cells are ignored too:
+        one stuck walk was painting thousands of cells that the next leg then refused to cross.
+        """
+        if not getattr(self, 'nav_fly_low_cruise', False):
+            return False
+        if gate is None:
+            return True
+        return not gate.footprint and not gate.loop
+
     def nav_block(self, position, heading, wide=False):
         """
         Mark the ground ahead of a stuck character as blocked for the rest of the run
@@ -575,6 +706,8 @@ class MapControl(MountSnackMixin, NavState):
             heading: Bearing it was going to
             wide: Stuck at the same place again, mark a wider and deeper area
         """
+        if self._stroll_ignores_region_wall():
+            return
         walk = load_walk(self.minimap.plane)
         if walk is None:
             return
@@ -659,6 +792,9 @@ class MapControl(MountSnackMixin, NavState):
         coverage and fire 100 m radar scans without teaching `WalkGrid` that mid-air cells are walkable).
         """
         return None
+
+    def nav_no_fix(self):
+        """The HUD may still have useful icons. Never feed a guessed position into track or coverage."""
 
     def nav_learn(self, force=False):
         """
@@ -826,13 +962,23 @@ class MapControl(MountSnackMixin, NavState):
         return max(self.GROUND_SPEED_DEFAULT, mount_v)
 
     def _nav_mount_distance(self):
+        # After a necessary dismount, get back on as soon as the next stretch is worth it.
+        if self.nav_keep_mounted:
+            return 20.
         if self.nav_mount_speed is not None and self.nav_mount_speed >= 8.5:
             return min(self.MOUNT_DISTANCE, 95.)
         return self.MOUNT_DISTANCE
 
+    def _nav_dismount_for(self, end, link=False):
+        """Pads and jumps always get off. The end of a route does too, unless the caller asked to stay mounted."""
+        if link:
+            return True
+        return bool(end) and not self.nav_keep_mounted
+
     def _fly_plane_key(self, plane=None):
+        """Normalize a MapPlane or numeric id for the per-plane flight state."""
         p = self.minimap.plane if plane is None else plane
-        return int(p) if p else 0
+        return int(getattr(p, 'id', p)) if p else 0
 
     def _fly_plane_fails_map(self):
         if self._nav_fly_plane_fails is None:
@@ -893,6 +1039,8 @@ class MapControl(MountSnackMixin, NavState):
         if plane and bool(airwall_crossing_mask([a], [b], int(plane))[0, 0]):
             return False
         gates = self.nav_gates_closed(plane)
+        if self._stroll_ignores_region_wall():
+            gates = [gate for gate in gates if gate.footprint or gate.loop]
         if not gates:
             return True
         ax, az = float(a[0]), float(a[1])
@@ -1038,6 +1186,76 @@ class MapControl(MountSnackMixin, NavState):
                 peak_y = max(peak_y, max(rim_hs) + 4.0)
         return start_y, end_y, peak_y
 
+    def nav_flight_ahead(self, plane, here, target, lookahead=None):
+        """
+        Ground to follow for a low cruise, along the next `lookahead` metres.
+
+        Uses the lowest mesh at each sample, so a cliff or tower beside the path does not become
+        the cruise altitude. A rise in the path itself is followed, at most FLY_LOW_RISE_CAP.
+        A wall within 8 m can add at most FLY_LOW_WALL_CAP, enough to clear a lip without
+        climbing the whole cliff. The window is FLY_LOW_LOOKAHEAD (ok-kibo looks 8-22 m, not 50).
+
+        Returns:
+            tuple[float | None, float | None]: (start_y, ground_y)
+        """
+        if here is None or target is None or not plane:
+            return None, None
+        if lookahead is None:
+            lookahead = self.FLY_LOW_LOOKAHEAD
+        span = distance(here, target)
+        if span > lookahead and span > 1.:
+            scale = float(lookahead) / float(span)
+            end = (
+                here[0] + (target[0] - here[0]) * scale,
+                here[1] + (target[1] - here[1]) * scale,
+            )
+        else:
+            end = (float(target[0]), float(target[1]))
+        walk = load_walk(plane)
+        mesh = walk.mesh if walk is not None else None
+        if mesh is None:
+            return None, None
+
+        def ground_at(pt):
+            inside = [
+                float(mesh.height(tri, pt))
+                for tri in mesh.candidates(pt, radius=2.0)
+                if mesh.contains(tri, pt)
+            ]
+            if inside:
+                return min(inside)
+            near = [float(mesh.height(tri, pt)) for tri in mesh.candidates(pt, radius=2.0)]
+            return min(near) if near else None
+
+        dx = float(end[0]) - float(here[0])
+        dz = float(end[1]) - float(here[1])
+        length = math.hypot(dx, dz) or 1.
+        side_x, side_z = -dz / length, dx / length
+        floors = []
+        extra = 0.
+        steps = 6
+        for i in range(steps + 1):
+            t = i / float(steps)
+            pt = (float(here[0]) + dx * t, float(here[1]) + dz * t)
+            floor = ground_at(pt)
+            if floor is None:
+                continue
+            floors.append(floor)
+            if t * length <= 20.:
+                for off in (8., -8.):
+                    side = ground_at((pt[0] + side_x * off, pt[1] + side_z * off))
+                    if side is not None and side > floor + 10.:
+                        extra = max(extra, min(side - floor, FLY_LOW_WALL_CAP))
+        if not floors:
+            return None, None
+        start_y = floors[0]
+        # Follow the path as it rises, but not a cliff that is still beyond this short window.
+        # A cliff that is still beyond this short window is not the cruise altitude. The cap is
+        # what the 100 m sphere can spare: clearance plus a small rise, then fly_low_desired()
+        # clamps the result again.
+        ground_y = min(max(floors), start_y + FLY_LOW_RISE_CAP) + extra
+        return start_y, ground_y
+
     def nav_flight_climb_need(self, plane, start, target, target_y=None):
         """
         Estimated vertical climb (metres) required to fly cleanly from `start` over any ridge to `target`.
@@ -1093,13 +1311,12 @@ class MapControl(MountSnackMixin, NavState):
             return False
         straight = distance(here, target)
         plane = self.minimap.plane
-        climb_need_early = self.nav_flight_climb_need(plane, here, target, target_y=height) if plane else 0.
         # When no ground path exists to the target's elevation layer (path is None, e.g. a floating 星律 or
         # rock pillar 5-14 m away) or target with explicit height sits on a >=5m cliff ledge nearby, allow
         # short-hop vertical takeoff; keep >=18m floor for un-heighted 2D ground walks that already have a path.
         if path is None:
             min_dist = 2.0
-        elif height is not None and climb_need_early >= 5.0:
+        elif height is not None and plane and self.nav_flight_climb_need(plane, here, target, target_y=height) >= 5.0:
             min_dist = 6.0
         else:
             min_dist = 18.0 if height is None else 15.0
@@ -1471,6 +1688,8 @@ class MapControl(MountSnackMixin, NavState):
         (`drop_height > 8.5 m`, preventing fall damage and landing atop canopies/poles), and
         dismount to foot.
         """
+        # Leaving the cruise. The next takeoff must not inherit a height from a flight that just landed.
+        self._fly_low_est_y = None
         if dismount and quick and self.nav_flying:
             self.joystick.fly_vertical_release()
             if drop_height > 8.5:
@@ -1532,6 +1751,17 @@ class MapControl(MountSnackMixin, NavState):
         else:
             self.joystick.release()
             self.joystick.fly_vertical_release()
+            if self.is_flying() and not dismount:
+                self.joystick.fly_down_hold(True)
+                t0 = time.time()
+                try:
+                    while time.time() - t0 < 2.0:
+                        self.device.screenshot()
+                        if not self.is_flying():
+                            break
+                finally:
+                    self.joystick.fly_vertical_release()
+                self.nav_riding = self.is_mounted()
             if dismount:
                 self.device.screenshot()
                 if self.is_flying():
@@ -1557,7 +1787,104 @@ class MapControl(MountSnackMixin, NavState):
         self.nav_flying = False
         self._nav_sync_speed_max(MountMotion if self.nav_riding else MotionModel)
 
+
+    # A minimap fix is logged about every 0.1 s and stalls the web log panel.
+    # Keep one line per NAV_FIX_LOG_INTERVAL seconds; warnings stay immediate.
+    NAV_FIX_LOG_INTERVAL = 3.0
+
+    def _log_nav_fix(self, message):
+        now = time.monotonic()
+        last = getattr(self, '_nav_fix_log_at', 0.0)
+        if now - last < self.NAV_FIX_LOG_INTERVAL:
+            return
+        self._nav_fix_log_at = now
+        logger.info(message)
+
+
+    def _fly_hold_low(self, position, target, est_y, end_y, climbing, descending, joystick, stam):
+        """
+        Keep the stroll cruise inside the band where a 100 m sphere still covers the ground.
+
+        The ground followed is only the next FLY_LOW_LOOKAHEAD metres. The far waypoint's elevation
+        is ignored until it is inside that window, then the height is capped at FLY_LOW_MAX_AGL
+        above the ground under the character.
+
+        Returns:
+            tuple[bool, bool]: (climbing, descending)
+        """
+        now = time.time()
+        cached = getattr(self, '_fly_low_cache', None)
+        if cached is None or now - cached[0] > 0.4 or distance(position, cached[1]) > 8.:
+            local, peak = self.nav_flight_ahead(self.minimap.plane, position, target)
+            self._fly_low_cache = (now, position, local, peak)
+        else:
+            local, peak = cached[2], cached[3]
+        if peak is None and local is None:
+            return climbing, descending
+        desired = fly_low_desired(local, peak, end_y, distance(position, target))
+        if desired is None or est_y is None:
+            return climbing, descending
+        can_climb = (
+            stam is None
+            or (climbing and stam >= self.FLY_STAMINA_CLIMB_MIN)
+            or (not climbing and stam >= self.FLY_STAMINA_RESUME)
+        )
+        command = fly_low_vertical(est_y, desired)
+        if command == 'up' and not can_climb:
+            command = 'level'
+        if command == 'up':
+            if descending:
+                joystick.fly_vertical_release()
+                descending = False
+            if not climbing:
+                joystick.fly_up_hold(True)
+                climbing = True
+        elif command == 'down':
+            if climbing:
+                joystick.fly_vertical_release()
+                climbing = False
+            if not descending:
+                joystick.fly_down_hold(True)
+                descending = True
+        elif climbing or descending:
+            joystick.fly_vertical_release()
+            climbing = False
+            descending = False
+        return climbing, descending
+
+    def _can_resume_cruise(self, here, waypoint):
+        """Scan in the air even if walking would be faster. Never interrupt a planned jump/pad."""
+        return (
+            self.nav_fly_low_cruise and self.nav_keep_mounted and not self._nav_dismounting
+            and here is not None and waypoint.speed == 'run'
+            and getattr(waypoint.position, 'kind', None) not in self.LINK_HOLD
+            and distance(here, waypoint.position) >= self.FLY_RESUME_MIN
+            and self._should_fly_shortcut(here, waypoint.position, None, height=waypoint.height)
+        )
+
     def _goto_fly(self, waypoint: Waypoint, climb_s=None, end=True):
+        result = self._goto_fly_once(waypoint, climb_s=climb_s, end=end)
+        if result != ['touchdown']:
+            return result
+        # The previous flight has released the controls. Retry once from the new fix, not the
+        # old ground route. Do not reuse a climb pulse calculated for a different altitude.
+        here = self.minimap.position
+        if not self._can_resume_cruise(here, waypoint):
+            return ['stuck']
+        logger.info(f'GotoFly: resume low cruise after touchdown at {here}')
+        result = self._goto_fly_once(waypoint, end=end)
+        if result == ['no_fly']:
+            # The first flight moved us: replan here instead of replaying its old approach.
+            return ['stuck']
+        if result == ['touchdown']:
+            landed = self.minimap.position
+            if landed is not None and distance(here, landed) < self.FLY_REFUSED_DISTANCE:
+                self.nav_fly_refused = landed
+                logger.info('GotoFly: repeated touchdown without progress, replan on the ground')
+            return ['stuck']
+        return result
+
+    def _goto_fly_once(self, waypoint: Waypoint, climb_s=None, end=True):
         """
         Closed-loop 3D aerial navigation to `waypoint` using universal HUD flight controls, adaptive
         online speed tracking, concurrent diagonal climb (`CONTACT_ACTION`), stamina-aware climb/recover
@@ -1565,7 +1892,7 @@ class MapControl(MountSnackMixin, NavState):
         and cliff back-off + climb-over recovery.
 
         Returns:
-            list[str]: `'arrive'`, `'no_fly'`, `'stuck'`, `'lost'`, `'timeout'`, `'combat'`, or expected_end
+            list[str]: `'arrive'`, `'no_fly'`, `'touchdown'`, `'stuck'`, `'lost'`, `'timeout'`, `'combat'`, or expected_end
         """
         tuning = self._nav_flight_tuning()
         start_pos = self.minimap.position
@@ -1586,10 +1913,51 @@ class MapControl(MountSnackMixin, NavState):
             min(max(0., raw_climb_m + extra_margin), climb_cap_m)
             if (start_y is not None and peak_y is not None) else 0.
         )
+        low_cruise = bool(getattr(self, 'nav_fly_low_cruise', False))
+        low_est = None
+        low_descend_held = 0.
+        low_airborne = False
+        if low_cruise and start_pos is not None and start_y is not None:
+            # The whole-leg peak would hold a high cruise after the ridge. Only the ground just
+            # ahead can lift the cruise, and never above the height whose sphere still covers the lanes.
+            local, ahead_peak = self.nav_flight_ahead(self.minimap.plane, start_pos, waypoint.position)
+            span = distance(start_pos, waypoint.position)
+            desired0 = fly_low_desired(
+                local if local is not None else start_y, ahead_peak, end_y, span)
+            low_airborne = self.is_flying()
+            if self.nav_keep_mounted and self.nav_flying and not low_airborne:
+                # A waypoint can change mid-swap too. Don't stack a takeoff pulse on an airborne mount.
+                while time.time() < self.nav_mount_hud_grace_until and not low_airborne:
+                    self.device.screenshot()
+                    low_airborne = self.is_flying()
+            carried = getattr(self, '_fly_low_est_y', None) if low_airborne else None
+            if low_airborne:
+                # Do not take off again. With no memory, assume the cap rather than the ground:
+                # assuming the ground made the cruise climb on top of an already high mount.
+                low_est = float(carried) if carried is not None else start_y + self.FLY_LOW_MAX_AGL
+                climb_need_m = 0.
+                agl = low_est - start_y
+                logger.info(
+                    f'GotoFly low cruise: already flying, keep {agl:.0f}m AGL, '
+                    f'lookahead {self.FLY_LOW_LOOKAHEAD:.0f}m, no extra takeoff'
+                )
+            else:
+                target_abs = desired0 if desired0 is not None else start_y + self.FLY_LOW_CLEARANCE
+                climb_need_m = min(max(0., target_abs - start_y), self.FLY_LOW_MAX_AGL)
+                low_est = start_y + climb_need_m
+                logger.info(
+                    f'GotoFly low cruise: clearance {self.FLY_LOW_CLEARANCE:.0f}m, '
+                    f'cap {self.FLY_LOW_MAX_AGL:.0f}m, lookahead {self.FLY_LOW_LOOKAHEAD:.0f}m, '
+                    f'initial climb {climb_need_m:.0f}m'
+                )
+            self._fly_low_est_y = low_est
+            self._fly_low_cache = None
         horiz_dist = distance(start_pos, waypoint.position) if start_pos is not None else math.inf
         # Live-calibrated on CloudWeb 日渡塔 (+163..210m): true_flyer FLY_UP vertical speed is 4.00 m/s
         # (1/3 of fast_move_speed=12000), so 4.45 * 0.85 = 3.78 m/s guarantees clearing 335.3m pinnacles.
-        est_rate = (4.45 if self.nav_fly_has_stamina is False else 3.0) * tuning['climb_eff']
+        est_rate = 7.0 if low_cruise else (
+            (4.45 if self.nav_fly_has_stamina is False else 3.0) * tuning['climb_eff']
+        )
         # For steep nearby cliffs/summits, tall tree canopies (+18 m+ on non-stamina flyers), or extreme sky-towers
         # (e.g. 日渡塔 +160..215m, 雾叶密林 giant tree crown +31.4m at 95m), hover-climb the full required
         # altitude during takeoff before cruising horizontally so we fly over canopies rather than under them.
@@ -1608,12 +1976,23 @@ class MapControl(MountSnackMixin, NavState):
             )
         min_climb = 1.5 if self.nav_fly_has_stamina is False else 0.7
         init_climb = min(max(climb_need_m / est_rate, min_climb), init_cap) if climb_s is None else climb_s
+        if low_cruise and climb_s is None:
+            # Already airborne: another takeoff pulse stacks on the real height while the new
+            # estimate starts near the ground, so the cruise climbs again. From the ground, climb
+            # only the capped clearance at the hover rate, not the whole-leg peak.
+            init_climb = 0. if low_airborne else climb_need_m / FLY_LOW_HOVER_RATE
         if not self.fly_takeoff(climb_s=init_climb, heading=init_heading):
             return ['no_fly']
         true_flyer = self.nav_fly_has_stamina is False
         climb_rate = (4.45 if true_flyer else 3.0) * tuning['climb_eff']
+        if low_cruise:
+            # The conservative rate is slower than this mount actually climbs, so the cruise
+            # keeps holding FLY_UP after it is already well above 25 m. Count the climb faster.
+            est_rate = 7.0
+            climb_rate = 7.0
         if (
-            true_flyer
+            not low_cruise
+            and true_flyer
             and climb_s is None
             and climb_need_m >= 12.0
             and (horiz_dist < climb_need_m * 4.5 or climb_need_m >= 18.0)
@@ -1758,13 +2137,24 @@ class MapControl(MountSnackMixin, NavState):
                     return ['combat']
 
                 flying_now = self.is_flying()
-                if not flying_now:
+                if not flying_now and low_cruise and self.nav_keep_mounted and now < self.nav_mount_hud_grace_until:
+                    # Keep steering and checking the minimap during a swap. Only debounce the HUD.
+                    landed_frames = 0
+                elif not flying_now:
                     landed_frames += 1
                     if landed_frames >= 2:
                         logger.info('GotoFly: touched down out of flight')
                         self.nav_flying = False
                         self.nav_riding = self.is_mounted()
                         self._nav_sync_speed_max(MountMotion if self.nav_riding else MotionModel)
+                        if low_cruise and self.nav_keep_mounted:
+                            self._fly_low_est_y = None
+                            fix = self.minimap.update(self.device.image, now=now, rotation=False).position
+                            if fix is not None and not resting:
+                                if (waypoint.height is None
+                                        and distance(fix, waypoint.position) <= waypoint.get_threshold(end)):
+                                    return ['arrive']
+                                return ['touchdown']
                         return ['stuck']
                 else:
                     landed_frames = 0
@@ -1780,7 +2170,18 @@ class MapControl(MountSnackMixin, NavState):
                             true_flyer = True
                     else:
                         no_stam_streak = 0
-                if climbing:
+                if low_cruise and low_est is not None:
+                    # Book the moving climb faster than a hover, and do not book the descent lag.
+                    # The old 7 m/s hold stayed on after the mount had already left the band.
+                    low_est, low_descend_held = fly_low_book(
+                        low_est, start_y, dt, climbing, descending or resting, low_descend_held,
+                        descent_rate=descent_rate, dt_cap=tuning['climb_dt_cap'],
+                    )
+                    self._fly_low_est_y = low_est
+                    if climbing or descending or resting:
+                        if hasattr(joystick, 'action_keepalive'):
+                            joystick.action_keepalive()
+                elif climbing:
                     # Cap per-frame credited climb dt so a CloudWeb stream stall never fakes +9m of altitude
                     climbed_s += min(dt, tuning['climb_dt_cap'])
                     if hasattr(joystick, 'action_keepalive'):
@@ -1808,10 +2209,17 @@ class MapControl(MountSnackMixin, NavState):
                     self.nav_fly_track_add(position)
                     fly_pos_hist = [h for h in fly_pos_hist if now - h[0] <= 2.2]
                     fly_pos_hist.append((now, position))
+                else:
+                    self.nav_no_fix()
                 controller.camera_hint(result.camera)
                 command = controller.step(position, now, age=time.time() - now, local=local)
-                logger.info(f'[Fly] {result} -> {command.action} {command.bearing:.0f} stam={stam}'
-                            f'{" CLIMB" if climbing else (" DESCEND" if descending else "")}')
+                agl_note = ''
+                if low_cruise and low_est is not None and start_y is not None:
+                    agl_note = f' agl={low_est - start_y:.0f}'
+                self._log_nav_fix(
+                    f'[Fly] {result} -> {command.action} {command.bearing:.0f} stam={stam}'
+                    f'{" CLIMB" if climbing else (" DESCEND" if descending else "")}{agl_note}'
+                )
 
                 # Predictive zero-delay drop-land: auto-gliding mounts do not brake to 0 m/s in mid-air,
                 # so lead the vertical dismount by ~0.35 * v_eff when closing directly onto the target,
@@ -1911,6 +2319,25 @@ class MapControl(MountSnackMixin, NavState):
                 if position is not None and can_drop_here and (
                     remain <= fly_threshold or remain <= drop_radius or orbit_break
                 ):
+                    if low_cruise and self.nav_keep_mounted:
+                        # Stroll scans only while flying. Landing here, then taking off again, is what
+                        # stacked another full climb onto the next waypoint.
+                        if climbing or descending:
+                            joystick.fly_vertical_release()
+                            climbing = False
+                            descending = False
+                        self._fly_low_est_y = low_est
+                        _mark_fly_landed_height(position)
+                        self._nav_record_speed(FlyMotion, controller)
+                        if controller.camera is not None:
+                            self.map_camera = controller.camera
+                        agl = (low_est - start_y) if (low_est is not None and start_y is not None) else None
+                        logger.info(
+                            'GotoFly low cruise: arrive still flying'
+                            + (f', est {agl:.0f}m above takeoff ground' if agl is not None else '')
+                        )
+                        self._nav_count('fly_arrive')
+                        return ['arrive']
                     # Before drop-landing on a higher rooftop/cliff/balcony, verify our accumulated climb
                     # has cleared `end_y + cliff_margin_m`; otherwise hover-climb straight up first so we
                     # land ON TOP instead of dropping right back underneath the roof.
@@ -1974,7 +2401,7 @@ class MapControl(MountSnackMixin, NavState):
                                 if time.time() - t_brake >= 0.30:
                                     break
                                 self.map_screenshot()
-                    self.fly_land(dismount=end, quick=True, drop_height=est_drop_m)
+                    self.fly_land(dismount=self._nav_dismount_for(end), quick=True, drop_height=est_drop_m)
                     landed = self.minimap.position
                     req_tol = waypoint.get_threshold(end)
                     fallback_tol = max(req_tol, waypoint.blocked_threshold, 2.5)
@@ -2090,8 +2517,13 @@ class MapControl(MountSnackMixin, NavState):
                         and remain <= slow_drop_radius
                     )
                     joystick.steer(command.bearing, run=steer_run)
+                    if low_cruise and not resting and position is not None and low_est is not None:
+                        climbing, descending = self._fly_hold_low(
+                            position, fly_wp.position, low_est, end_y,
+                            climbing, descending, joystick, stam,
+                        )
                     # Concurrent diagonal climb while flying forward (uses independent CONTACT_ACTION finger)
-                    if not resting and climbed_s < climb_budget_s:
+                    elif not resting and climbed_s < climb_budget_s:
                         can_climb = (stam is None
                                      or (climbing and stam >= self.FLY_STAMINA_CLIMB_MIN)
                                      or (not climbing and stam >= self.FLY_STAMINA_RESUME))
@@ -2113,7 +2545,7 @@ class MapControl(MountSnackMixin, NavState):
                     # elevated cliff/spire (`target_has_drop and end_y > start_y + 4.0`) so we never throw away
                     # cliff clearance or fight the arrival elevation guard.
                     descent_floor = max(5.0, tuning['cliff_margin_m'] + 2.0)
-                    if (climbs == 0 and not climbing and not resting and position is not None
+                    if (not low_cruise and climbs == 0 and not climbing and not resting and position is not None
                             and start_y is not None and end_y is not None
                             and not (target_has_drop and end_y > start_y + 4.0)):
                         est_y = start_y + climbed_s * climb_rate - descended_s * descent_rate
@@ -2251,9 +2683,16 @@ class MapControl(MountSnackMixin, NavState):
                             pulse = 3.8
                         else:
                             pulse = 2.8 if (climb_need_m >= 12.0 or true_flyer) else 1.8
+                        if low_cruise:
+                            # A long recovery climb is what leaves the sphere. Clear the lip, then the
+                            # band brings the cruise back down. ok-kibo uses a 1.5 s bump here.
+                            pulse = min(pulse, 1.5)
                         self._fly_climb_pulse(pulse)
                         climbed_s += pulse
                         climb_budget_s = max(climb_budget_s, climbed_s + 3.5)
+                        if low_cruise and low_est is not None:
+                            low_est += pulse * FLY_LOW_HOVER_RATE * FLY_LOW_FORWARD_GAIN
+                            self._fly_low_est_y = low_est
                         now_after = time.time()
                         if controller.start_time is not None:
                             controller.start_time += hold_s + pulse
@@ -2277,16 +2716,23 @@ class MapControl(MountSnackMixin, NavState):
                     return ['stuck']
 
                 if command.is_end:
-                    if climbing:
+                    if climbing or descending:
                         joystick.fly_vertical_release()
                         climbing = False
+                        descending = False
                     self._nav_record_speed(FlyMotion, controller)
                     if controller.camera is not None:
                         self.map_camera = controller.camera
+                    if low_cruise and self.nav_keep_mounted and command.action == 'arrive':
+                        self._fly_low_est_y = low_est
+                        _mark_fly_landed_height(position)
+                        self._nav_count('fly_arrive')
+                        logger.info('GotoFly low cruise: route end, stay flying')
+                        return ['arrive']
                     if command.action == 'arrive':
                         _mark_fly_landed_height(position)
                         self._nav_count('fly_arrive')
-                    self.fly_land(dismount=end or command.action != 'arrive')
+                    self.fly_land(dismount=self._nav_dismount_for(end) or command.action != 'arrive')
                     return [command.action]
         finally:
             joystick.fly_vertical_release()
@@ -2433,7 +2879,11 @@ class MapControl(MountSnackMixin, NavState):
             if self.nav_riding:
                 # The game takes a ground mount away in water: swim on with the speeds on foot.
                 # Flying mounts hover cleanly over water, so check both is_mounted() and is_flying().
-                if self.nav_flying:
+                if self.nav_fly_low_cruise and self.nav_keep_mounted:
+                    # A flying mount can also touch down without dismounting.
+                    missing = not (self.is_flying() if self.nav_flying else self.is_mounted())
+                    dismounted = dismounted + 1 if missing and now >= self.nav_mount_hud_grace_until else 0
+                elif self.nav_flying:
                     if not self.is_flying() and not self.is_mounted():
                         dismounted += 1
                     else:
@@ -2441,11 +2891,14 @@ class MapControl(MountSnackMixin, NavState):
                 else:
                     dismounted = dismounted + 1 if not self.is_mounted() else 0
                 if dismounted >= 2:
-                    logger.info('Got off the mount without a tap: water')
-                    self.nav_riding = False
+                    logger.info('Lost mount or flight without a tap')
+                    self.nav_riding = (self.nav_flying and self.nav_fly_low_cruise and self.nav_keep_mounted
+                                       and self.is_mounted())
                     self.nav_flying = False
-                    controller.motion = MotionModel
-                    self._nav_sync_speed_max(MotionModel)
+                    if self.nav_fly_low_cruise:
+                        self._fly_low_est_y = None
+                    controller.motion = MountMotion if self.nav_riding else MotionModel
+                    self._nav_sync_speed_max(controller.motion)
             result = self.minimap.update(self.device.image, now=now, rotation=False)
             freeze_fn = getattr(self.minimap, 'freeze_sample', None)
             if callable(freeze_fn) and self.device.image is not None:
@@ -2455,11 +2908,22 @@ class MapControl(MountSnackMixin, NavState):
                     freeze_hist = [h for h in freeze_hist if now - h[0] <= 2.2]
                     freeze_hist.append((now, vp, sample))
             position, local = result.position, result.local
+            if position is None:
+                self.nav_no_fix()
             if position is not None:
                 # Walking is progress, the stuck detection of the device is for screens that never change
                 self.device.stuck_record_clear()
                 self.nav_track_add(position)
                 self.nav_height_track(position)
+                if dismounted >= 2:
+                    dismounted = 0
+                    if self._can_resume_cruise(position, waypoint):
+                        joystick.release()
+                        logger.info(f'Goto {waypoint}: resume low cruise after losing mount')
+                        flight = self._goto_fly(waypoint, end=end)
+                        if flight != ['no_fly']:
+                            return flight
+                        continue  # Keep walking on a fresh frame if the mount was refused.
                 reckon = None
                 reckon_relocate = self.RECKON_RELOCATE
             elif controller.last_position is not None or self.minimap.position is not None:
@@ -2525,8 +2989,10 @@ class MapControl(MountSnackMixin, NavState):
             cloud_lag = 0.18 if self._nav_is_cloud() else 0.0
             command = controller.step(position, now, age=time.time() - now + cloud_lag, local=local)
             reckoned = f' reckoned ({position[0]:.1f}, {position[1]:.1f})' if reckon is not None else ''
-            logger.info(f'{result}{reckoned} -> {command.action} {command.bearing:.0f} run={command.run} '
-                        f'camera={command.camera:.0f}')
+            self._log_nav_fix(
+                f'{result}{reckoned} -> {command.action} {command.bearing:.0f} run={command.run} '
+                f'camera={command.camera:.0f}'
+            )
             if result.position is None and reckon is not None and len(freeze_hist) >= 2 and controller.down \
                     and not controller.settling and now - controller.down_time >= 1.2:
                 frozen = self._minimap_frozen(freeze_hist, now)
@@ -2713,7 +3179,9 @@ class MapControl(MountSnackMixin, NavState):
         around_deadline = time.time() + max(waypoint.timeout or 150., 150.)
 
         def _can_try_fly(pos):
-            return fly_attempts < 2 and (
+            # Stroll stays in the air: a failed hop should get another try instead of a long walk.
+            limit = 4 if getattr(self, 'nav_keep_mounted', False) else 2
+            return fly_attempts < limit and (
                 fly_tried_at is None or (pos is not None and distance(fly_tried_at, pos) >= 15.)
             )
 
@@ -2723,6 +3191,14 @@ class MapControl(MountSnackMixin, NavState):
                 return ['timeout']
             motion = FlyMotion if self.nav_flying else (MountMotion if self.nav_riding else MotionModel)
             here = self.minimap.position
+            if _can_try_fly(here) and self._can_resume_cruise(here, waypoint):
+                fly_tried_at = here
+                fly_attempts += 1
+                logger.info(f'Goto {waypoint}: prefer low cruise over ground route')
+                fly_res = self._goto_fly(waypoint, end=end)
+                if fly_res not in (['no_fly'], ['stuck']):
+                    return fly_res
+                continue  # Re-read position and motion before planning the fallback.
             walk = self.nav_walk() if here is not None else None
             path = None
             if here is not None and replans >= self.ROAD_DETOUR and not road_tried:
@@ -2768,9 +3244,28 @@ class MapControl(MountSnackMixin, NavState):
                     return ['unreachable']
                 plan = self.nav_plan(here, waypoint.position, radius=radius, heights=heights)
                 if not plan.ok:
-                    # Neither the mesh nor the grid has a way: try aerial flight before giving up as unreachable
-                    if _can_try_fly(here) and self._should_fly_shortcut(
-                            here, waypoint.position, None, walk=walk, height=waypoint.height):
+                    # Neither the mesh nor the grid has a way: try aerial flight before giving up as unreachable.
+                    # Stroll also flies an obstacles-only refusal. Those are learned stuck-cells or a region
+                    # outline, and the 100 m scan never starts if the leg is dropped on the ground.
+                    stroll_over = (
+                        self._stroll_ignores_region_wall()
+                        and plan.reason == 'obstacles'
+                        and _can_try_fly(here)
+                        and self.nav_fly_allowed()
+                        and 2. <= distance(here, waypoint.position) <= self._fly_max_dist()
+                        and (not self.minimap.plane or (
+                            self.nav_flight_clear_of_gates(self.minimap.plane, here, waypoint.position)
+                            and not self._nav_target_has_roof(
+                                self.minimap.plane, waypoint.position, height=waypoint.height, start=here)
+                        ))
+                    )
+                    if stroll_over:
+                        logger.info(
+                            f'Goto {waypoint}: no ground way ({plan.reason}), stroll flies '
+                            f'{distance(here, waypoint.position):.0f}m'
+                        )
+                    if stroll_over or (_can_try_fly(here) and self._should_fly_shortcut(
+                            here, waypoint.position, None, walk=walk, height=waypoint.height)):
                         fly_tried_at = here
                         fly_attempts += 1
                         fly_res = self._goto_fly(waypoint, end=end)
@@ -2858,7 +3353,23 @@ class MapControl(MountSnackMixin, NavState):
             if not self.nav_riding and self.is_locked_on(self.device.image):
                 logger.info(f'Goto {waypoint}: stuck while locked on, unlocking')
                 self._nav_unlock()
-            if self.nav_riding:
+            if self.nav_riding and getattr(self, 'nav_keep_mounted', False) and _can_try_fly(position) \
+                    and self.nav_fly_allowed() and distance(position, waypoint.position) <= self._fly_max_dist() \
+                    and (not self.minimap.plane or (
+                        self.nav_flight_clear_of_gates(self.minimap.plane, position, waypoint.position)
+                        and not self._nav_target_has_roof(
+                            self.minimap.plane, waypoint.position, height=waypoint.height, start=position
+                        ))):
+                # Scanning only happens in the air. Do not get off and push through grass or a cliff.
+                fly_tried_at = position
+                fly_attempts += 1
+                logger.info(f'Goto {waypoint}: stuck riding, fly over (stay mounted)')
+                self._nav_count('fly_unstuck')
+                fly_res = self._goto_fly(waypoint, end=end)
+                if fly_res not in (['no_fly'], ['stuck']):
+                    return fly_res
+                continue
+            if self.nav_riding and not getattr(self, 'nav_keep_mounted', False):
                 # A mount is wider than the character: get off and try again on foot
                 logger.info(f'Goto {waypoint}: stuck riding, go on foot')
                 if self.nav_flying:
@@ -2866,7 +3377,8 @@ class MapControl(MountSnackMixin, NavState):
                 else:
                     self.mount_set(False)
                 continue
-            if _can_try_fly(position) and replans >= 1 and self.nav_fly_allowed() \
+            on_foot_fly = replans >= 1 or getattr(self, 'nav_keep_mounted', False)
+            if _can_try_fly(position) and on_foot_fly and self.nav_fly_allowed() \
                     and distance(position, waypoint.position) <= self._fly_max_dist() \
                     and (not self.minimap.plane or (
                         self.nav_flight_clear_of_gates(self.minimap.plane, position, waypoint.position)
@@ -3401,6 +3913,9 @@ class MapControl(MountSnackMixin, NavState):
                         self.mount_set(False)
                 # Skip pre-mounting a ground mount when entering a low-ceiling pocket or about to fly straight off
                 skip_ground_mount = low_pocket and self._path_length(waypoints) <= 22.0
+                if waypoints and self.nav_fly_low_cruise and self.nav_keep_mounted:
+                    if self.nav_flying or self._can_resume_cruise(self.minimap.position, waypoints[0]):
+                        skip_ground_mount = True
                 if len(waypoints) == 1 and self.nav_fly_allowed() and self.nav_fly_has_stamina is False:
                     here = self.minimap.position
                     if here is not None and 28. <= distance(here, waypoints[0].position) <= self._fly_max_dist():
@@ -3433,7 +3948,7 @@ class MapControl(MountSnackMixin, NavState):
                 )
                         if waypoint.threshold is None or waypoint.threshold > takeoff:
                             waypoint = replace(waypoint, threshold=takeoff)
-                    if self.nav_riding and (end or link) and not self._nav_dismounting:
+                    if self.nav_riding and self._nav_dismount_for(end, link) and not self._nav_dismounting:
                         self._ride_to_dismount(waypoint)
                     elif link and self.nav_riding:
                         self.mount_set(False)
@@ -3452,9 +3967,11 @@ class MapControl(MountSnackMixin, NavState):
                     if result[-1] != 'arrive':
                         logger.warning(f'Goto stopped at {waypoint}: {result}')
                         break
-                if self.nav_flying:
-                    self.fly_land(dismount=True)
-                elif self.nav_riding:
+                keep_flying = (self.nav_fly_low_cruise and self.nav_keep_mounted
+                               and results and results[-1] == 'arrive')
+                if self.nav_flying and not keep_flying:
+                    self.fly_land(dismount=not self.nav_keep_mounted)
+                elif self.nav_riding and not self.nav_keep_mounted:
                     self.mount_set(False)
                 if self.nav_follower_away:
                     if results and results[-1] == 'arrive':

@@ -32,3 +32,12 @@ class Stroll(a.GroupBase):
     Scan: bool = True
     Census: bool = True
     RadarRefresh: bool = False
+    RareScan: bool = False
+    ResetProgress: bool = False
+
+    def post_edit(self, old: e.Self, edits):
+        if not edits.get('ResetProgress'):
+            return
+        self.ResetProgress = False
+        from tasks.stroll.reset import reset_stroll_for_edit
+        reset_stroll_for_edit()

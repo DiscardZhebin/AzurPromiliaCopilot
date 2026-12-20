@@ -67,6 +67,21 @@ class StrollProgress:
     def running(self):
         return bool(self.started) and not self.finished
 
+    def needs_daily_reset(self, now=None):
+        """Whether this unfinished sweep belongs to the previous server day.
+
+        The game refreshes wild kibo at 04:00 (UTC+8), so an interrupted sweep
+        must not carry its coverage into the next server day.  The check is
+        intentionally made when a task starts; it does not mutate the saved
+        record until the caller starts the new sweep.
+        """
+        if not self.running:
+            return False
+        from tasks.stroll.census import server_date
+
+        current = time.time() if now is None else now
+        return server_date(self.started) != server_date(current)
+
     def start(self, radius, scan, now=None):
         """
         Begin a sweep: the maps start over, what is known of the teleports stays
@@ -107,7 +122,8 @@ class StrollProgress:
         state['key'] = plan.key
         state['plan'] = plan.to_json()
         state['legs'] = {}
-        if not state['planned']:
+        # An initial empty plan can be superseded when the teleport recheck finds a landing.
+        if not state['planned'] or (plan.legs and not state['planned'].get('legs')):
             state['planned'] = {'swept': round(plan.share, 4), 'swept_of_coverable': round(plan.coverable_share, 4),
                                 'metres': round(plan.length), 'seconds': round(plan.seconds),
                                 'legs': len(plan.legs), 'teleports': plan.teleports}
